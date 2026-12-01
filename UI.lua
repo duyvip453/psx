@@ -690,7 +690,7 @@ local function createSection(caption)
     currentSection.AutomaticSize=Enum.AutomaticSize.Y
     local layout=Instance.new("UIGridLayout")
     layout.SortOrder=Enum.SortOrder.LayoutOrder
-    layout.CellSize=UDim2.new(0.5,-8,0,66)
+    layout.CellSize=UDim2.new(0.5,-8,0,56)
     layout.CellPadding=UDim2.fromOffset(16,8)
     layout.FillDirectionMaxCells=2
     layout.Parent=currentSection
@@ -721,15 +721,19 @@ local function createToggle(id,caption)
     local feature = assert(features[id],"Missing feature: "..id)
     assert(type(feature.duy)=="function","Feature has no duy: "..id)
     local order = #currentSection:GetChildren()
-    local slot = group(currentSection,id,0,0,320,66)
+    local slot = group(currentSection,id,0,0,320,56)
     slot.LayoutOrder = order
-    local label = text(slot,caption,4,19,178,28,true)
-    label.Size = UDim2.new(1,-164,0,28)
+    local label = text(slot,caption,4,14,194,28,true)
+    label.Size = UDim2.new(1,-128,0,28)
+    label.TextScaled=false
+    label.TextSize=18
     label.TextXAlignment = Enum.TextXAlignment.Left
     label.TextWrapped=true
-    local controlButton, controlLabel = button(slot,redTemplate,"Toggle","Off",190,4,140,58)
+    local controlButton, controlLabel = button(slot,redTemplate,"Toggle","Off",206,8,108,40)
+    controlLabel.TextScaled=false
+    controlLabel.TextSize=26
     controlButton.AnchorPoint = Vector2.new(1,0)
-    controlButton.Position = UDim2.new(1,-6,0,4)
+    controlButton.Position = UDim2.new(1,-6,0,8)
     local control = {value=false}
     function control:Set(value,_silent)
         assert(type(value)=="boolean","Toggle value must be true/false")
@@ -746,20 +750,20 @@ local function createToggle(id,caption)
 end
 -- Fields and dropdowns use registry callbacks for both UI and launcher.
 local function createInput(id,caption,minimum,maximum)
-    local slot=group(currentSection,id,0,0,320,66)
+    local slot=group(currentSection,id,0,0,320,56)
     slot.LayoutOrder=#currentSection:GetChildren()
-    local captionLabel=text(slot,caption,4,8,156,50,true)
+    local captionLabel=text(slot,caption,4,4,174,48,true)
     captionLabel.TextScaled=false
     captionLabel.TextSize=18
     captionLabel.TextWrapped=true
     captionLabel.TextXAlignment=Enum.TextXAlignment.Left
     local input=Instance.new("TextBox")
-    input.Size=UDim2.fromOffset(140,44)
-    input.Position=UDim2.fromOffset(174,11)
+    input.Size=UDim2.fromOffset(128,36)
+    input.Position=UDim2.fromOffset(186,10)
     input.BackgroundColor3=Color3.fromRGB(238,240,244)
     input.TextColor3=Color3.fromRGB(50,52,58)
     input.Font=Enum.Font.FredokaOne
-    input.TextSize=21
+    input.TextSize=20
     input.ClearTextOnFocus=false
     input.Parent=slot
     local rounding=Instance.new("UICorner")
@@ -784,14 +788,14 @@ local function createInput(id,caption,minimum,maximum)
     end)
 end
 local function createDropdown(id,caption,values)
-    local slot=group(currentSection,id,0,0,320,66)
+    local slot=group(currentSection,id,0,0,320,56)
     slot.LayoutOrder=#currentSection:GetChildren()
-    local captionLabel=text(slot,caption,4,8,156,50,true)
+    local captionLabel=text(slot,caption,4,4,174,48,true)
     captionLabel.TextScaled=false
     captionLabel.TextSize=18
     captionLabel.TextWrapped=true
     captionLabel.TextXAlignment=Enum.TextXAlignment.Left
-    local selector,label=button(slot,greenTemplate,"Select","",174,11,140,44)
+    local selector,label=button(slot,greenTemplate,"Select","",186,10,128,36)
     label.TextScaled=false
     label.TextSize=18
     local menu=frame(panel,"Options",0,0,280,#values*48+16,false,2)
@@ -821,27 +825,6 @@ local function createDropdown(id,caption,values)
             menu.Visible=false
         end)
     end
-end
-
-local function createHatchProgress()
-    local slot=group(currentSection,"HatchProgress",0,0,320,66)
-    slot.LayoutOrder=#currentSection:GetChildren()
-    local label=text(slot,"",4,4,308,58,true)
-    label.TextScaled=false
-    label.TextSize=16
-    label.TextWrapped=true
-    label.TextXAlignment=Enum.TextXAlignment.Left
-    local elapsed=0
-    connections[#connections+1]=game:GetService("RunService").Heartbeat:Connect(function(delta)
-        elapsed+=delta
-        if elapsed<0.5 then return end
-        elapsed=0
-        local runtime=env.DuyDuyPSXRuntime
-        if not runtime or not runtime.Status then return end
-        local status=runtime.Status()
-        local suffix=not status.flags.PSXAutoHatch and "Off" or status.completed>=status.quota and "Complete - waiting for next zone" or status.pendingHatch and "Hatching..." or status.errors.Hatch and "Waiting for coins / requirements" or "Preparing hatch"
-        label.Text=("%s | %d / %d pets\n%s"):format(status.area or "Zone",status.completed,status.quota,suffix)
-    end)
 end
 
 -- [UI-14] STARTUP CONFIG — gộp saved/launcher trước khi kích hoạt nút
@@ -904,8 +887,7 @@ createToggle("PSXFarm","Auto Farm")
 createSection("HATCH")
 createDropdown("PSXEggType","Egg group",{"Egg 1","Egg 2","Gold Egg 1","Gold Egg 2"})
 createInput("PSXEggQuota","Hatch per zone",1,10000)
-createToggle("PSXAutoHatch","Auto Hatch (1 or 3)")
-createHatchProgress()
+createToggle("PSXAutoHatch","Auto Hatch")
 
 createSection("DELETE PETS")
 createInput("PSXDeleteCount","Delete from inventory end",1,1000)
