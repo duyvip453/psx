@@ -3,6 +3,69 @@
 return function(context)
     context=context or {}
     local env=getgenv()
+    -- [SET-00] ENTER PSX — run before any PSX-only Library or farm setup.
+    local PSX_PLACE_ID=85920622393590
+    if game.PlaceId~=PSX_PLACE_ID then
+        local previousEntry=env.DuyDuyPSXEntry
+        if previousEntry and previousEntry.Stop then previousEntry.Stop() end
+        local service=game:GetService("TeleportService")
+        local player=game.Players.LocalPlayer
+        local active=true
+        local connections={}
+        local nextAttempt=0
+        local attempts=0
+        local redirect={Redirecting=true,Defaults={},errors={}}
+        env.DuyDuyPSXEntry=redirect
+        function redirect.Stop()
+            active=false
+            for _,connection in ipairs(connections) do connection:Disconnect() end
+            table.clear(connections)
+        end
+        -- Keep the latest launcher through teleport; queued duplicate loaders
+        -- share a destination guard, rather than starting multiple UIs.
+        local queue=queue_on_teleport or queue_on_tp or queueonteleport or queueontp
+        if type(queue)=="function" then
+            local ok,problem=pcall(function()
+                local json=game:GetService("HttpService"):JSONEncode(context.launchConfig or {})
+                service:SetTeleportSetting("DuyDuyPSXLauncher",json)
+                local url=(context.rawBase or "https://raw.githubusercontent.com/duyvip453/psx/main/").."UI.lua"
+                queue(([[
+if game.PlaceId==%s and not getgenv().__DuyDuyPSXEntryLoaded then
+    getgenv().__DuyDuyPSXEntryLoaded=true
+    local ok,problem=pcall(function()
+        local json=game:GetService("TeleportService"):GetTeleportSetting("DuyDuyPSXLauncher")
+        getgenv().DuyDuyPSXConfig=json and game:GetService("HttpService"):JSONDecode(json) or {}
+        assert(loadstring(game:HttpGet(%q)))()
+    end)
+    if not ok then getgenv().__DuyDuyPSXEntryLoaded=nil;warn("[PSX entry] "..tostring(problem)) end
+end
+]]):format(tostring(PSX_PLACE_ID),url))
+            end)
+            if not ok then redirect.errors.queue=tostring(problem);warn("[PSX entry] Cannot queue launcher: "..tostring(problem)) end
+        else
+            warn("[PSX entry] Executor cannot queue scripts; run the launcher again after arriving in PSX.")
+        end
+        connections[#connections+1]=service.TeleportInitFailed:Connect(function(who,_,message,placeId)
+            if active and who==player and placeId==PSX_PLACE_ID then
+                redirect.errors.teleport=tostring(message)
+                nextAttempt=os.clock()+10
+            end
+        end)
+        connections[#connections+1]=game:GetService("RunService").Heartbeat:Connect(function()
+            if not active or game.PlaceId==PSX_PLACE_ID or os.clock()<nextAttempt or attempts>=3 then return end
+            attempts+=1
+            nextAttempt=os.clock()+30
+            local ok,problem=pcall(service.Teleport,service,PSX_PLACE_ID,player)
+            if not ok then
+                redirect.errors.teleport=tostring(problem)
+                nextAttempt=os.clock()+10
+                warn("[PSX entry] "..tostring(problem))
+            end
+        end)
+        return redirect
+    end
+    local previousEntry=env.DuyDuyPSXEntry
+    if previousEntry and previousEntry.Stop then previousEntry.Stop() end
     local previous=env.DuyDuyPSXSettings
     if previous and previous.Stop then previous.Stop() end
     local player=game.Players.LocalPlayer
