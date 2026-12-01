@@ -227,14 +227,20 @@ if previous and previous.Stop then previous.Stop() end
 local psxContext=state and state.psxContext or {}
 if type(psxContext)~="table" then psxContext={} end
 if psxContext.startedAt==nil then psxContext.startedAt=scriptStartedAt end
+psxContext.launchConfig=launchConfig
+psxContext.rawBase=RAW_BASE
+local settingsFactory=settingsChunk()
+assert(type(settingsFactory)=="function","setting.lua must return a feature factory")
+local settings=settingsFactory(psxContext)
+if settings.Redirecting then
+    if state and state.onCleanup then state.onCleanup(settings.Stop) end
+    return settings
+end
 local featureFactory=featureChunk()
 assert(type(featureFactory)=="function","psx.lua must return a feature factory")
 local features=featureFactory(psxContext)
 assert(type(features)=="table" and type(features.Stop)=="function",
     "psx.lua must return features and Stop")
-local settingsFactory=settingsChunk()
-assert(type(settingsFactory)=="function","setting.lua must return a feature factory")
-local settings=settingsFactory(psxContext)
 assert(type(settings)=="table" and type(settings.Stop)=="function","setting.lua must return features and Stop")
 local foregroundStop=features.Stop
 for id,value in pairs(settings.Defaults) do
