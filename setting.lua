@@ -1,1 +1,145 @@
+-- duyvip453/psx: local setting3.lua -> GitHub setting.lua.
+-- Background only. UI / configuration / saving remain in UI3.lua.
+return function(context)
+    context=context or {}
+    local env=getgenv()
+    local previous=env.DuyDuyPSXSettings
+    if previous and previous.Stop then previous.Stop() end
+    local player=game.Players.LocalPlayer
+    local runService=game:GetService("RunService")
+    local active=true
+    local flags={PSXInfinityPetSpeed=false,PSXAutoCollectOrb=false}
+    local features={Defaults={PSXInfinityPetSpeed=true,PSXAutoCollectOrb=true}}
+    local runtime={flags=flags,errors={},snaps=0,orbGroups=0}
+    env.DuyDuyPSXSettings=runtime
+    local library,states,orbScript,collect,orbData
+    local nextDiscovery=0
+    local connections={}
+    local renderName="DuyDuyPSXPetSpeed"
 
+    -- [SET-01] NATIVE REFERENCES — retry loading, never scan all closures.
+    local function discover()
+        if os.clock()<nextDiscovery then return end
+        nextDiscovery=os.clock()+2
+        library=context.library or require(game.ReplicatedStorage:WaitForChild("Library",2))
+        assert(library and library.Loaded,"PSX Library is not ready")
+        if flags.PSXInfinityPetSpeed and not states then
+            assert(getconnections and debug.getupvalues,"Pet speed needs getconnections/debug.getupvalues")
+            for _,connection in ipairs(getconnections(library.Signal.Fired("Select Coin"))) do
+                if type(connection.Function)=="function" then
+                    for _,fn in ipairs(debug.getupvalues(connection.Function)) do
+                        if type(fn)=="function" and debug.info(fn,"n")=="SelectCoin" then
+                            local value=debug.getupvalue(fn,4)
+                            if type(value)=="table" then states=value;break end
+                        end
+                    end
+                end
+                if states then break end
+            end
+            assert(states,"Native pet states are not ready")
+        end
+        if flags.PSXAutoCollectOrb and not collect then
+            local scripts=player.PlayerScripts:FindFirstChild("Scripts")
+            local gameScripts=scripts and scripts:FindFirstChild("Game")
+            orbScript=gameScripts and gameScripts:FindFirstChild("Orbs")
+            assert(orbScript and getsenv,"Native orb script is not ready")
+            local native=getsenv(orbScript)
+            local fn=native and native.Collect
+            assert(type(fn)=="function","Native orb Collect is not ready")
+            local data=debug.getupvalue(fn,1)
+            assert(type(data)=="table","Native orb data is unavailable")
+            collect,orbData=fn,data
+        end
+    end
+    local function checked(kind,fn)
+        local ok,problem=pcall(fn)
+        if ok then runtime.errors[kind]=nil
+        elseif runtime.errors[kind]~=tostring(problem) then
+            runtime.errors[kind]=tostring(problem)
+            warn("[PSX settings / "..kind.."] "..tostring(problem))
+        end
+    end
+
+    -- [SET-02] PET SPEED — same attack ring as native Pets.Tick.
+    -- Move its interpolation position, then let native code calculate arrival
+    -- and call onArrive. Never forge arrived or send a second Farm Coin here.
+    local widths={2.6,7.4,22.3}
+    local function speedStep()
+        if not states or not library.WorldCmds.HasLoaded() then return end
+        for _,state in pairs(states) do
+            local spawned=state.spawned
+            local target=state.target
+            if spawned and spawned.owner==player and state.farming and not state.arrived
+                and typeof(target)=="Instance" and target:IsA("BasePart") and target.Parent
+                and type(state.randomRotation)=="number" then
+                local coin=target.Parent:FindFirstChild("Coin")
+                local dir=state.petData and library.Directory.Pets[state.petData.id]
+                if coin and coin:IsA("BasePart") and dir then
+                    local sizeClass=dir.titanic and 3 or dir.huge and 2 or 1
+                    local radius=2.5+widths[sizeClass]/2
+                    if spawned.meshes and #spawned.meshes>0 then
+                        radius=radius-spawned.meshes[1].Offset.Z
+                    end
+                    for index=1,sizeClass do radius=radius+widths[index]*0.333 end
+                    radius=radius+math.max(4.5,math.max(coin.Size.X,coin.Size.Z)/2*1.1)
+                    local goal=coin:GetPivot()*CFrame.Angles(0,math.rad(state.randomRotation),0)*CFrame.new(0,0,radius)
+                    state.lastPositionLerp=CFrame.new(goal.X,0,goal.Z)
+                    runtime.snaps+=1
+                end
+            end
+        end
+    end
+
+    -- [SET-03] ORBS — native data contains merged IDs, not just Part.Name.
+    -- Collect queues these IDs; the game's own heartbeat sends Claim Orbs.
+    local function collectStep()
+        if not collect or not orbScript.Parent or not library.WorldCmds.HasLoaded() then return end
+        local character=player.Character
+        if not character or not character:FindFirstChild("HumanoidRootPart") then return end
+        local parts={}
+        for part,data in pairs(orbData) do
+            if typeof(part)=="Instance" and part:IsA("BasePart") and part.Parent
+                and type(data)=="table" and type(data.ids)=="table" then
+                parts[#parts+1]=part
+                if #parts>=64 then break end
+            end
+        end
+        for _,part in ipairs(parts) do
+            if not active or not flags.PSXAutoCollectOrb then break end
+            if orbData[part] and part.Parent then
+                collect(part)
+                runtime.orbGroups+=1
+            end
+        end
+    end
+
+    -- [SET-04] LIFECYCLE — one render callback; orb work only every 0.5s.
+    runService:BindToRenderStep(renderName,Enum.RenderPriority.Last.Value-1,function()
+        if active and flags.PSXInfinityPetSpeed and states then checked("Speed",speedStep) end
+    end)
+    local elapsed=0
+    connections[#connections+1]=runService.Heartbeat:Connect(function(dt)
+        if not active or not (flags.PSXInfinityPetSpeed or flags.PSXAutoCollectOrb) then return end
+        elapsed+=dt
+        if elapsed<0.5 then return end
+        elapsed=0
+        checked("Discovery",discover)
+        if flags.PSXAutoCollectOrb then checked("Orbs",collectStep) end
+    end)
+    function features.Stop()
+        if not active then return end
+        active=false
+        for id in pairs(flags) do flags[id]=false end
+        runService:UnbindFromRenderStep(renderName)
+        for _,connection in ipairs(connections) do connection:Disconnect() end
+        table.clear(connections)
+    end
+    runtime.Stop=features.Stop
+    for id in pairs(flags) do
+        features[id]={duy=function(on)
+            flags[id]=active and on==true
+            if flags[id] then nextDiscovery=0 end
+        end}
+    end
+    return features
+end
