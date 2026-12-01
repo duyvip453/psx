@@ -389,6 +389,7 @@ local function referenceButton(name,bottom,top)
 end
 local redTemplate=referenceButton("PS99Red",Color3.fromRGB(255,2,61),Color3.fromRGB(255,39,125))
 local greenTemplate=referenceButton("PS99Green",Color3.fromRGB(92,239,0),Color3.fromRGB(163,253,28))
+local blueTemplate=referenceButton("PS99Blue",Color3.fromRGB(0,139,255),Color3.fromRGB(69,211,255))
 local dividerTemplate=nil
 
 -- 3. STYLE / KHUNG NATIVE — giữ bố cục đã chốt.
@@ -795,7 +796,7 @@ local function createDropdown(id,caption,values)
     captionLabel.TextSize=18
     captionLabel.TextWrapped=true
     captionLabel.TextXAlignment=Enum.TextXAlignment.Left
-    local selector,label=button(slot,greenTemplate,"Select","",186,10,128,36)
+    local selector,label=button(slot,blueTemplate,"Select","",186,10,128,36)
     label.TextScaled=false
     label.TextSize=18
     local menu=frame(panel,"Options",0,0,280,#values*48+16,false,2)
@@ -816,7 +817,7 @@ local function createDropdown(id,caption,values)
         menu.Visible=not menu.Visible
     end)
     for index,value in ipairs(values) do
-        local option=button(menu,greenTemplate,"Option"..index,value,12,8+(index-1)*48,256,42)
+        local option=button(menu,blueTemplate,"Option"..index,value,12,8+(index-1)*48,256,42)
         option.ZIndex=61
         local optionLabel=option:FindFirstChild("TextLabel")
         if optionLabel then optionLabel.ZIndex=62 end
@@ -883,6 +884,7 @@ createSection("FARM")
 createDropdown("PSXFarmTarget","Breaker priority",{"Nearest","Highest HP","Lowest HP"})
 createToggle("PSXFarmTeleport","Teleport to breaker")
 createToggle("PSXFarm","Auto Farm")
+createToggle("PSXAutoOpenZone","Auto Open Zone")
 
 createSection("HATCH")
 createDropdown("PSXEggType","Egg group",{"Egg 1","Egg 2","Gold Egg 1","Gold Egg 2"})
