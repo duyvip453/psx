@@ -589,6 +589,33 @@ return function(context)
     function runtime.Status()
         return {target=target and target.id,area=runtime.area,errors=runtime.errors,flags=flags,options=options,hatches=session.hatches,quota=options.PSXEggQuota,completed=runtime.area and (session.hatches[runtime.area] or 0) or 0,pendingHatch=pendingHatch~=nil,pendingDelete=pendingDelete~=nil,pendingArea=pendingArea and pendingArea.name}
     end
+    -- ==================== PSX READ-ONLY UI DATA ====================
+    function features.StatsSnapshot()
+        local L=api()
+        local data=save()
+        if not data then return end
+        local world=L.WorldCmds.Get()
+        local worldDir=L.Directory.Worlds[world]
+        local currency=worldDir and worldDir.mainCurrency or "Coins"
+        local pets={}
+        local equippedIds=equipped(data)
+        for _,pet in ipairs(data.Pets or {}) do
+            if equippedIds[pet.uid] then
+                local dir=L.Directory.Pets[pet.id]
+                if dir then
+                    local prefix=pet.dm and "Dark Matter " or pet.r and "Rainbow " or pet.g and "Golden " or ""
+                    pets[#pets+1]={uid=pet.uid,name=prefix..(dir.name or tostring(pet.id)),
+                        icon=pet.dm and dir.darkMatterThumbnail or pet.g and dir.goldenThumbnail or dir.thumbnail,
+                        strength=pet.s or 0,rainbow=pet.r==true}
+                end
+            end
+        end
+        table.sort(pets,function(a,b)
+            if a.strength~=b.strength then return a.strength>b.strength end
+            return a.uid<b.uid
+        end)
+        return {diamonds=data.Diamonds,coinName=currency,coins=data[currency],pets=pets,world=world}
+    end
     -- ==================== PSX CONTROL LOGIC ====================
     for _,id in ipairs({"PSXFarm","PSXAutoOpenZone","PSXAutoHatch","PSXAutoDelete"}) do
         features[id]={duy=function(on)
