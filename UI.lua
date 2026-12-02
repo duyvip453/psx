@@ -6,26 +6,48 @@
 -- UI-00 Khởi chạy | UI-01 Registry | UI-02 Đọc/ghi config | UI-03 Tải PSX
 -- UI-04 Runtime/auto-save/cleanup | UI-05 Mẫu native | UI-06 Hàm style
 -- UI-07 Khung/resize | UI-08 Logo | UI-09 Cuộn chung | UI-10 Thông tin
--- UI-11 Inventory (trống) | UI-12 Bố cục chức năng | UI-13 Hàm tạo nút
+-- UI-11 Pet đang equip | UI-12 Bố cục chức năng | UI-13 Hàm tạo nút
 -- UI-14 Áp config lúc mở | UI-15 KHAI BÁO NÚT | UI-16 Khởi tạo có cleanup
--- Hai vùng INFORMATION và CHECK INVENTORY chờ thiết kế dữ liệu PSX.
+-- INFORMATION 1: diamond/coin theo world; INFORMATION 2 chờ thiết kế.
 -- Tìm lỗi: không lưu -> UI-02/UI-04; sai bố cục -> UI-06..UI-12;
 -- bấm không chạy -> UI-13 rồi logic AF-* trong psx.lua.
 -- ============================================================================
 -- [UI-00] KHỞI CHẠY / NHẬN CẤU HÌNH NGOÀI
 local state = ...
 -- Launcher: mode = "normal" hoặc "kaitun".
-local DEFAULT_MODE = "normal"
+local DEFAULT_MODE = "kaitun"
 local scriptStartedAt = os.clock()
 local env = getgenv()
 local launchConfig = env.DuyDuyPSXConfig
 env.DuyDuyPSXConfig = nil
 if type(launchConfig)~="table" then launchConfig = {} end
-local playMode=tostring(launchConfig.mode or DEFAULT_MODE):lower()
+local playMode=tostring(launchConfig.mode or (launchConfig.controls and launchConfig.controls.PSXMode) or DEFAULT_MODE):lower()
 assert(playMode=="normal" or playMode=="kaitun","mode must be normal or kaitun")
 launchConfig.mode=playMode
 local RAW_BASE = "https://raw.githubusercontent.com/duyvip453/psx/main/"
 local moduleReload = "?reload="..tostring(os.time())
+-- Clear public names; old launcher/API names continue to resolve here.
+local controlNames={
+    PSXAutoFarm="PSXFarm", PSXUseTeleport="PSXFarmTeleport",
+    PSXBreakerPriority="PSXFarmTarget", PSXAutoOpenZone="PSXAutoOpenZone",
+    PSXAutoHatch="PSXAutoHatch", PSXEggSelection="PSXEggType",
+    PSXHatchPetsPerZone="PSXEggQuota", PSXDeletePetWhenFull="PSXAutoDelete",
+    PSXFastPetMovement="PSXInfinityPetSpeed", PSXAutoCollectOrbs="PSXAutoCollectOrb",
+}
+local legacyNames={}
+for public,old in pairs(controlNames) do legacyNames[old]=public end
+local workerFlags={PSXAutoFarm=true,PSXAutoOpenZone=true,PSXAutoHatch=true,PSXDeletePetWhenFull=true}
+local function normalizeControls(values)
+    local result={}
+    for id,value in pairs(values or {}) do
+        if not legacyNames[id] or legacyNames[id]==id then result[id]=value end
+    end
+    for id,value in pairs(values or {}) do
+        local public=legacyNames[id]
+        if public and result[public]==nil then result[public]=value end
+    end
+    return result
+end
 
 -- 1. REGISTRY: ui_controls.lua đóng gói nguyên nguồn, không tải registry ngoài.
 -- [UI-01] BEGIN REGISTRY — dùng chung cho UI và API bên ngoài
@@ -176,13 +198,15 @@ local configPath = configFolder.."/duy duy psx.json"
 local disk = state and state.configIO or {
     read=readfile, write=writefile, exists=isfile, mkdir=makefolder,
 }
+local savedMode
 local function loadConfig()
     if type(disk.read)~="function" or type(disk.exists)~="function" then return {} end
     local ok, result = pcall(function()
         if not disk.exists(configPath) then return {} end
         local data = http:JSONDecode(disk.read(configPath))
         assert(type(data)=="table" and data.version==1 and type(data.controls)=="table")
-        return data.controls
+        savedMode=data.mode
+        return normalizeControls(data.controls)
     end)
     if not ok then warn("[Duy Duy] Cannot read saved config; using defaults."); return {} end
     return result
@@ -197,7 +221,7 @@ local function writeConfig(values)
             pcall(disk.mkdir,"duy duy psx")
             pcall(disk.mkdir,configFolder)
         end
-        disk.write(configPath,http:JSONEncode({version=1,controls=values}))
+        disk.write(configPath,http:JSONEncode({version=1,mode=playMode,controls=values}))
     end)
     if not ok then warn("[Duy Duy] Cannot write config file.") end
     return ok
@@ -251,15 +275,18 @@ function features.Stop()
     settings.Stop()
     foregroundStop()
 end
+for public,old in pairs(controlNames) do
+    features[public]=features[old]
+    features.Defaults[public]=features.Defaults[old]
+    if public~=old then features.Defaults[old]=nil end
+end
+features.Defaults.PSXMode=playMode=="normal" and "Normal" or "Kaitun"
+local applyMode
+features.PSXMode={duy=function(value)if applyMode then applyMode(value:lower()) end end}
 -- [UI-04] RUNTIME — thay bản cũ, auto-save, API và dọn UI/worker khi đóng
 local savedControls = loadConfig()
 local registry = createRegistry(nil)
--- Hidden background controls still use the same registry / external API.
-for id,value in pairs(settings.Defaults) do
-    local control={value=value}
-    function control:Set(on) self.value=on end
-    registry:Register(id,"toggle",control,function(on) settings[id].duy(on) end,{name=id,tab="Settings"})
-end
+-- Setting controls are now visible at the bottom, using this same registry.
 -- Compatibility with saved launchers: the old count flag remains accepted,
 -- but is fixed at one and has no visible input anymore.
 do
@@ -297,9 +324,13 @@ local function scheduleSave()
     end)
 end
 local originalSet = registry.Set
+local originalGet = registry.Get
+local originalApply = registry.Apply
+function registry:Apply(values,phase) return originalApply(self,normalizeControls(values),phase) end
+function registry:Get(id) return originalGet(self,legacyNames[id] or id) end
 function registry:Set(id,value)
     assert(not controller.stopped,"Duy Duy UI has stopped")
-    local result = originalSet(self,id,value)
+    local result = originalSet(self,legacyNames[id] or id,value)
     scheduleSave()
     return result
 end
@@ -564,10 +595,12 @@ local function resize()
 end
 connections[#connections+1] = surface:GetPropertyChangedSignal("AbsoluteSize"):Connect(resize)
 
--- [UI-VISIBILITY] Normal: ẩn bảng và mở lại bằng nút nhỏ trên hotbar.
-if playMode=="normal" then
+-- [UI-VISIBILITY] Both modes can hide/reopen the panel.
+do
     local hideButton=button(panel,redTemplate,"HideUI","−",674,8,48,38)
     local showButton=button(surface,greenTemplate,"ShowUI","PSX",0,0,64,38)
+    local showLabel=showButton:FindFirstChild("TextLabel")
+    if showLabel then showLabel.TextScaled=false;showLabel.TextSize=20 end
     showButton.AnchorPoint=Vector2.new(0.5,1)
     showButton.Position=UDim2.new(0.5,0,1,-112)
     showButton.Visible=false
@@ -626,11 +659,11 @@ scroll.Active = true
 scroll.ClipsDescendants = true
 scroll.Parent = panel
 
--- Hai vùng thông tin để thiết kế nội dung sau.
+-- Information 1 reads currency data; Information 2 remains available.
 -- [UI-10] INFORMATION — chỉ dựng nhãn; dữ liệu/tính toán nằm ở ST-INFO1/2.
 local informationLabels={}
 local informationBoxes={}
-local rowCounts={1,1}
+local rowCounts={2,1}
 for index=1,2 do
     local box = group(scroll,"Information"..index,(index-1)*352,0,336,0)
     box.AutomaticSize=Enum.AutomaticSize.Y
@@ -659,17 +692,17 @@ for index=1,2 do
     end
 end
 
--- Vùng kiểm tra kho; chưa đọc hoặc sửa inventory.
+-- Read-only display of the pets currently equipped by the player.
 -- [UI-11] INVENTORY — sprite native, số lượng góc phải, tên đầy đủ xuống dòng.
 local inventory = group(scroll,"Inventory",0,266,688,0)
 inventory.AutomaticSize=Enum.AutomaticSize.Y
 header(inventory,"CHECK INVENTORY",688)
-local hint = text(inventory,"",20,42,648,28,true)
+local hint = text(inventory,"Waiting for equipped pets...",20,36,648,24,true)
 hint.TextScaled=false
 hint.TextSize=17
 hint.TextXAlignment = Enum.TextXAlignment.Center
 hint.TextColor3 = Color3.fromRGB(135,137,144)
-local petList=group(inventory,"Pets",0,38,688,0)
+local petList=group(inventory,"Pets",0,66,688,0)
 petList.AutomaticSize=Enum.AutomaticSize.Y
 local petGrid=Instance.new("UIGridLayout")
 petGrid.CellSize=UDim2.new(0.25,-12,0,122)
@@ -677,6 +710,66 @@ petGrid.CellPadding=UDim2.fromOffset(16,12)
 petGrid.FillDirectionMaxCells=4
 petGrid.SortOrder=Enum.SortOrder.LayoutOrder
 petGrid.Parent=petList
+
+-- [UI-11-DATA] One snapshot per second while visible; reuse cards by UID.
+-- All game reads stay in psx.lua, with no per-pet network requests.
+local petCards={}
+local function formatAmount(value)
+    if type(value)~="number" or value~=value or math.abs(value)==math.huge then return "Wait..." end
+    return tostring(math.floor(value)):reverse():gsub("(%d%d%d)","%1,"):reverse():gsub("^,","")
+end
+local function refreshStats()
+    if type(features.StatsSnapshot)~="function" then
+        hint.Text="Update psx.lua to display equipped pets."
+        return
+    end
+    local snapshot=features.StatsSnapshot()
+    if controller.stopped or not snapshot then return end
+    informationLabels[1][1].Text="Diamonds: "..formatAmount(snapshot.diamonds)
+    informationLabels[1][2].Text=(snapshot.coinName or "Coins")..": "..formatAmount(snapshot.coins)
+    local seen={}
+    for index,pet in ipairs(snapshot.pets or {}) do
+        seen[pet.uid]=true
+        local card=petCards[pet.uid]
+        if not card then
+            local slot=group(petList,"Pet_"..pet.uid,0,0,160,122)
+            local icon=Instance.new("ImageLabel")
+            icon.Name="PetIcon";icon.BackgroundTransparency=1
+            icon.Size=UDim2.fromOffset(64,64);icon.Position=UDim2.new(0.5,-32,0,6)
+            icon.ScaleType=Enum.ScaleType.Fit;icon.Parent=slot
+            local label=text(slot,"",4,76,152,42,true)
+            label.Size=UDim2.new(1,-8,0,42)
+            label.TextScaled=false;label.TextSize=15;label.TextWrapped=true
+            card={slot=slot,icon=icon,label=label}
+            petCards[pet.uid]=card
+        end
+        card.slot.LayoutOrder=index
+        card.label.Text=pet.name
+        card.icon.Image=pet.icon or ""
+        local gradient=card.icon:FindFirstChildOfClass("UIGradient")
+        if pet.rainbow and not gradient then
+            gradient=Instance.new("UIGradient")
+            gradient.Color=ColorSequence.new({ColorSequenceKeypoint.new(0,Color3.fromRGB(255,100,110)),
+                ColorSequenceKeypoint.new(0.5,Color3.fromRGB(120,255,150)),ColorSequenceKeypoint.new(1,Color3.fromRGB(110,160,255))})
+            gradient.Parent=card.icon
+        elseif not pet.rainbow and gradient then gradient:Destroy() end
+    end
+    for uid,card in pairs(petCards) do
+        if not seen[uid] then card.slot:Destroy();petCards[uid]=nil end
+    end
+    hint.Text="Equipped pets: "..tostring(#(snapshot.pets or {}))
+end
+local statsElapsed=1
+local statsBusy=false
+connections[#connections+1]=game:GetService("RunService").Heartbeat:Connect(function(dt)
+    if controller.stopped or not panel.Visible or statsBusy then return end
+    statsElapsed+=dt
+    if statsElapsed<1 then return end
+    statsElapsed=0;statsBusy=true
+    local ok=pcall(refreshStats)
+    statsBusy=false
+    if not ok and not controller.stopped then hint.Text="Waiting for PSX data..." end
+end)
 
 -- Vùng chức năng; logic thực tế nằm trong psx.lua (GitHub: psx.lua).
 -- [UI-12] FUNCTIONS LAYOUT — grid và tự tăng chiều dài nội dung
@@ -843,13 +936,27 @@ local function createDropdown(id,caption,values)
 end
 
 -- [UI-14] STARTUP CONFIG — gộp saved/launcher trước khi kích hoạt nút
+applyMode=function(mode)
+    if mode==playMode then return end
+    assert(mode=="normal" or mode=="kaitun","Invalid mode")
+    -- Pause before changing the profile so no old task keeps running midway.
+    for id in pairs(workerFlags) do registry:Set(id,false) end
+    playMode=mode
+    launchConfig.mode=mode
+    surface.BackgroundTransparency=mode=="normal" and 1 or 0
+    if mode=="kaitun" then
+        for _,id in ipairs({"PSXAutoOpenZone","PSXDeletePetWhenFull","PSXAutoHatch","PSXAutoFarm"}) do registry:Set(id,true) end
+    end
+    scheduleSave()
+end
 local function finish()
     -- Chỉ áp cấu hình sau khi đã tạo hết control, và đã hợp nhất override.
     local known, merged = {}, table.clone(features.Defaults or {})
+    if playMode=="kaitun" then for id in pairs(workerFlags) do merged[id]=true end end
     for _,entry in ipairs(registry:List()) do
         known[entry.id] = entry.type
         local value = savedControls[entry.id]
-        if entry.type~="button" and value~=nil then
+        if entry.type~="button" and value~=nil and (not workerFlags[entry.id] or savedMode==playMode) then
             if entry.type~="toggle" or type(value)=="boolean" then merged[entry.id]=value end
         end
     end
@@ -858,7 +965,7 @@ local function finish()
             local values = launchConfig[key]
             if values~=nil then
                 assert(type(values)=="table",key.." must be a table")
-                for id,value in pairs(values) do
+                for id,value in pairs(normalizeControls(values)) do
                     assert(known[id] and known[id]~="button","Unknown config flag: "..tostring(id))
                     merged[id] = value
                 end
@@ -866,16 +973,18 @@ local function finish()
         end
         if playMode=="normal" then
             for id,kind in pairs(known) do
-                if kind=="toggle" and id~="PSXFarmTeleport" and settings.Defaults[id]==nil then
+                if kind=="toggle" and workerFlags[id] then
                     merged[id]=false
                 end
             end
         end
+        merged.PSXMode=playMode=="normal" and "Normal" or "Kaitun"
         registry:Apply(merged)
         local actions={}
         for _,action in ipairs(launchConfig.actions or {}) do
             local id=type(action)=="table" and action.set
-            if playMode=="normal" and id and known[id]=="toggle" and id~="PSXFarmTeleport" and settings.Defaults[id]==nil then continue end
+            id=legacyNames[id] or id
+            if playMode=="normal" and id and workerFlags[id] then continue end
             actions[#actions+1]=action
         end
         registry:Run(actions)
@@ -894,19 +1003,26 @@ end
 -- ============================================================================
 -- [UI-15] EDIT HERE: KHAI BÁO NÚT — logic cùng tên đặt trong psx.lua
 -- ==================== PSX CONTROLS ====================
+createSection("PLAY MODE")
+createDropdown("PSXMode","Play mode",{"Normal","Kaitun"})
+
 createSection("FARM")
-createDropdown("PSXFarmTarget","Breaker priority",{"Nearest","Highest HP","Lowest HP"})
-createToggle("PSXFarmTeleport","Teleport to breaker")
-createToggle("PSXFarm","Auto Farm")
+createDropdown("PSXBreakerPriority","Choose breaker by",{"Nearest","Highest HP","Lowest HP"})
+createToggle("PSXUseTeleport","Teleport movement")
+createToggle("PSXAutoFarm","Auto Farm")
 createToggle("PSXAutoOpenZone","Auto Open Zone")
 
 createSection("HATCH")
-createDropdown("PSXEggType","Egg group",{"Egg 1","Egg 2","Gold Egg 1","Gold Egg 2"})
-createInput("PSXEggQuota","Hatch per zone",1,10000)
+createDropdown("PSXEggSelection","Egg to hatch",{"Egg 1","Egg 2","Gold Egg 1","Gold Egg 2"})
+createInput("PSXHatchPetsPerZone","Pets to hatch per zone",1,10000)
 createToggle("PSXAutoHatch","Auto Hatch")
 
 createSection("DELETE PETS")
-createToggle("PSXAutoDelete","Delete when full")
+createToggle("PSXDeletePetWhenFull","Delete 1 pet when full")
+
+createSection("SETTINGS")
+createToggle("PSXFastPetMovement","Fast pet movement")
+createToggle("PSXAutoCollectOrbs","Auto Collect Orbs")
 
 -- Hoàn tất: đọc config đã lưu, áp launcher, hiện giao diện và tự lưu.
 return finish()
