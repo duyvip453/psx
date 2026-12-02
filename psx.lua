@@ -3,10 +3,10 @@ return function(context)
     context = context or {}
     local features = {}
     local active = true
-    local flags = {PSXFarm=false, PSXAutoHatch=false, PSXAutoDelete=false}
+    local flags = {PSXFarm=false, PSXAutoOpenZone=false, PSXAutoHatch=false, PSXAutoDelete=false}
     local options = {PSXFarmTeleport=true, PSXFarmTarget="Nearest", PSXEggType="Egg 2", PSXEggQuota=15, PSXDeleteCount=5}
     features.Defaults = {
-        PSXFarm=false, PSXAutoHatch=false, PSXAutoDelete=false,
+        PSXFarm=false, PSXAutoOpenZone=false, PSXAutoHatch=false, PSXAutoDelete=false,
         PSXFarmTeleport=true, PSXFarmTarget="Nearest", PSXEggType="Egg 2",
         PSXEggQuota=15, PSXDeleteCount=5,
     }
@@ -24,6 +24,8 @@ return function(context)
     local session = previous and previous.jobId == game.JobId and previous.session or {hatches={}}
     pendingHatch=session.pendingHatch
     pendingDelete=session.pendingDelete
+    local pendingArea=session.pendingArea
+    local nextAreaAttempt=0
     local runtime: any = {jobId=game.JobId, session=session, flags=flags, options=options, errors={}}
     environment.DuyDuyPSXRuntime = runtime
 
@@ -86,6 +88,67 @@ return function(context)
             end
         end
         return best
+    end
+
+    -- ==================== PSX AUTO OPEN ZONE ====================
+    -- Ordinary gates in the highest owned world's progression only. Special
+    -- doors / locked updates / world travel keep their separate game rules.
+    local function nextZone(area)
+        local L=api()
+        local current=L.Directory.Areas[area]
+        if not current then return end
+        local best,bestDir
+        for name,dir in pairs(L.Directory.Areas) do
+            if dir.world==current.world and not dir.isShop and not dir.hidden
+                and not dir.hideGatePurchase and dir.gate and type(dir.id)=="number"
+                and dir.id>(current.id or 0) and L.RebornLock.AreaOpen(name)
+                and L.WorldCmds.HasAccess(dir.world) and not L.WorldCmds.HasArea(name)
+                and type(dir.gate.cost)=="number" and type(dir.gate.currency)=="string" then
+                if not bestDir or dir.id<bestDir.id or dir.id==bestDir.id and name<best then
+                    best,bestDir=name,dir
+                end
+            end
+        end
+        return best,bestDir
+    end
+    local approachGate
+    local function openZoneStep(area,token)
+        local L=api()
+        if pendingArea then
+            if L.WorldCmds.HasArea(pendingArea.name) then
+                pendingArea=nil
+                session.pendingArea=nil
+                report("Zone",nil)
+                return false
+            else
+                report("Zone","Waiting for zone ownership confirmation; no additional purchase will be sent.")
+                return true
+            end
+        end
+        if not flags.PSXAutoOpenZone or os.clock()<nextAreaAttempt then return false end
+        local name,dir=nextZone(area)
+        if not name then report("Zone",nil);return false end
+        local gate=dir.gate
+        if (save()[gate.currency] or 0)<gate.cost then return false end
+        if not active or epoch~=token or not L.WorldCmds.CanDoAction() then return false end
+        if not approachGate(area,name,token) then return true end
+        -- Movement yields: recheck permission, ownership and funds at the gate.
+        if not active or epoch~=token or not flags.PSXAutoOpenZone then return true end
+        if L.WorldCmds.HasArea(name) then return true end
+        if not L.WorldCmds.CanDoAction() or (save()[gate.currency] or 0)<gate.cost then return true end
+        -- Set pending BEFORE the request can yield; preserve it across re-exec.
+        pendingArea={name=name}
+        session.pendingArea=pendingArea
+        nextAreaAttempt=os.clock()+5
+        local accepted,message=invoke("Buy Area",name)
+        if accepted==false then
+            pendingArea=nil
+            session.pendingArea=nil
+            report("Zone",message or "Zone purchase was not accepted.")
+        end
+        -- nil / thrown requests are ambiguous: wait for replicated ownership,
+        -- rather than sending the same potentially successful purchase again.
+        return true
     end
     local function nativeTeleport(area)
         local L = api()
@@ -210,6 +273,43 @@ return function(context)
                 end
             end
         end
+    end
+    -- Stand outside the thin side of the gate, on the player's current side.
+    -- Do not use its bounding radius: gates are very wide walls.
+    approachGate=function(area,name,token)
+        if not ensureMap(area) or epoch~=token then return false end
+        local map=workspace:FindFirstChild("__MAP")
+        local gates=map and map:FindFirstChild("Gates")
+        local model=gates and gates:FindFirstChild(name)
+        local part=model and model:FindFirstChildWhichIsA("BasePart")
+        local c,_,root=character()
+        if not part or not c then report("Zone","Waiting for the "..name.." gate to load.");return false end
+        local position=part.CFrame:PointToObjectSpace(root.Position)
+        local thinX=part.Size.X<=part.Size.Z
+        local side=(thinX and position.X or position.Z)>=0 and 1 or -1
+        local half=(thinX and part.Size.X or part.Size.Z)/2
+        local offset=thinX and Vector3.new(side*(half+7),0,0) or Vector3.new(0,0,side*(half+7))
+        local point=part.CFrame:PointToWorldSpace(offset)
+        local floorY=part.Position.Y-part.Size.Y/2
+        local ray=RaycastParams.new()
+        ray.FilterType=Enum.RaycastFilterType.Exclude
+        ray.FilterDescendantsInstances={c,gates,workspace.__THINGS.Pets,workspace.__THINGS.Coins}
+        local ground=workspace:Raycast(Vector3.new(point.X,floorY+12,point.Z),Vector3.new(0,-32,0),ray)
+        if not ground or ground.Normal.Y<0.7 then report("Zone","No safe ground beside the gate.");return false end
+        local overlap=OverlapParams.new()
+        overlap.FilterType=Enum.RaycastFilterType.Exclude
+        overlap.FilterDescendantsInstances={c,workspace.__THINGS.Pets}
+        for _,obstacle in ipairs(workspace:GetPartBoundsInBox(CFrame.new(ground.Position+Vector3.new(0,3,0)),Vector3.new(5,5,5),overlap)) do
+            if obstacle.CanCollide then report("Zone","Gate approach is obstructed.");return false end
+        end
+        releaseTarget()
+        if not active or epoch~=token or not flags.PSXAutoOpenZone then return false end
+        if not moveTo(ground.Position,token) then return false end
+        task.wait(0.2)
+        local _,_,arrivedRoot=character()
+        local interaction=part.Position-Vector3.new(0,part.Size.Y/3,0)
+        return active and epoch==token and flags.PSXAutoOpenZone and part.Parent~=nil
+            and arrivedRoot~=nil and (arrivedRoot.Position-interaction).Magnitude<=30
     end
     local function farmStep(area, token)
         local L=api()
@@ -357,17 +457,12 @@ return function(context)
         local batch=hatchBatch(options.PSXEggQuota-completed,free)
         if free<1 then report("Hatch","Pet inventory is full.");return false end
         local remaining=options.PSXEggQuota-completed
-        local cycle=session.hatchCycle
-        if not cycle or cycle.area~=area or cycle.egg~=id then
-            local required=dir.cost*remaining
-            if (data[dir.currency] or 0)<required then
-                report("Hatch",("%d/%d pets in %s. Farming until %s %s is available."):format(completed,options.PSXEggQuota,area,tostring(required),dir.currency))
-                return false
-            end
-            session.hatchCycle={area=area,egg=id}
-        end
-        if (data[dir.currency] or 0)<dir.cost*batch then
-            session.hatchCycle=nil
+        -- Recheck the WHOLE outstanding quota every time. An old cycle must not
+        -- bypass this when quota changes or coins were spent elsewhere.
+        session.hatchCycle=nil
+        local required=dir.cost*remaining
+        if (data[dir.currency] or 0)<required then
+            report("Hatch",("%d/%d pets in %s. Farming until %s %s is available."):format(completed,options.PSXEggQuota,area,tostring(required),dir.currency))
             return false
         end
         if not ensureMap(area) or epoch~=token then return true end
@@ -382,7 +477,14 @@ return function(context)
         ray.FilterDescendantsInstances={game.Players.LocalPlayer.Character,model,workspace.__THINGS.Pets}
         local ground=workspace:Raycast(point+Vector3.new(0,8,0),Vector3.new(0,-25,0),ray)
         if not ground or not moveTo(ground.Position,token) or epoch~=token then return true end
-        local before={};for _,pet in ipairs(save().Pets) do before[pet.uid]=true end
+        -- Travel can yield: do not purchase if the full remaining budget was
+        -- spent during the trip or a newer area was unlocked in the meantime.
+        data=save()
+        if highestArea()~=area or (data[dir.currency] or 0)<required then return false end
+        free=(data.MaxSlots or 0)-#data.Pets
+        if free<1 then return false end
+        batch=hatchBatch(remaining,free)
+        local before={};for _,pet in ipairs(data.Pets) do before[pet.uid]=true end
         pendingHatch={before=before,key=key,egg=id,expected=batch,at=os.clock()}
         session.pendingHatch=pendingHatch
         local ok,message=invoke("Buy Egg",id,batch==3,false)
@@ -433,14 +535,23 @@ return function(context)
         runtime.area=area
         if not area then return end
         local token=epoch
+        if pendingArea then
+            openZoneStep(area,token)
+            if flags.PSXFarm then farmStep(highestArea() or area,token) end
+            return
+        end
         if flags.PSXAutoHatch and hatchStep(area,token) then return end
+        if flags.PSXAutoOpenZone and openZoneStep(area,token) then
+            if flags.PSXFarm then farmStep(area,token) end
+            return
+        end
         if flags.PSXFarm then farmStep(area,token) end
     end
     local function start()
         if worker then return end
         worker=task.spawn(function()
             while active do
-                if flags.PSXFarm or flags.PSXAutoHatch or flags.PSXAutoDelete or pendingHatch or pendingDelete then
+                if flags.PSXFarm or flags.PSXAutoOpenZone or flags.PSXAutoHatch or flags.PSXAutoDelete or pendingHatch or pendingDelete or pendingArea then
                     local ok,problem=pcall(step)
                     report("Worker",not ok and tostring(problem) or nil)
                 end
@@ -456,10 +567,10 @@ return function(context)
     end
     runtime.Stop=features.Stop
     function runtime.Status()
-        return {target=target and target.id,area=runtime.area,errors=runtime.errors,flags=flags,options=options,hatches=session.hatches,quota=options.PSXEggQuota,completed=runtime.area and (session.hatches[runtime.area] or 0) or 0,pendingHatch=pendingHatch~=nil,pendingDelete=pendingDelete~=nil}
+        return {target=target and target.id,area=runtime.area,errors=runtime.errors,flags=flags,options=options,hatches=session.hatches,quota=options.PSXEggQuota,completed=runtime.area and (session.hatches[runtime.area] or 0) or 0,pendingHatch=pendingHatch~=nil,pendingDelete=pendingDelete~=nil,pendingArea=pendingArea and pendingArea.name}
     end
     -- ==================== PSX CONTROL LOGIC ====================
-    for _,id in ipairs({"PSXFarm","PSXAutoHatch","PSXAutoDelete"}) do
+    for _,id in ipairs({"PSXFarm","PSXAutoOpenZone","PSXAutoHatch","PSXAutoDelete"}) do
         features[id]={duy=function(on)
             flags[id]=on==true
             epoch+=1
