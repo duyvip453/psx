@@ -4,11 +4,11 @@ return function(context)
     local features = {}
     local active = true
     local flags = {PSXFarm=false, PSXAutoOpenZone=false, PSXAutoHatch=false, PSXAutoDelete=false}
-    local options = {PSXFarmTeleport=true, PSXFarmTarget="Nearest", PSXEggType="Egg 2", PSXEggQuota=15, PSXDeleteCount=5}
+    local options = {PSXFarmTeleport=true, PSXFarmTarget="Nearest", PSXEggType="Egg 2", PSXEggQuota=15, PSXDeleteCount=1}
     features.Defaults = {
         PSXFarm=false, PSXAutoOpenZone=false, PSXAutoHatch=false, PSXAutoDelete=false,
         PSXFarmTeleport=true, PSXFarmTarget="Nearest", PSXEggType="Egg 2",
-        PSXEggQuota=15, PSXDeleteCount=5,
+        PSXEggQuota=15, PSXDeleteCount=1,
     }
     local library
     local transport = {}
@@ -17,6 +17,7 @@ return function(context)
     local pendingHatch
     local pendingDelete
     local worker
+    local deleteWorker
     local epoch = 0
     local environment = getgenv()
     local previous = environment.DuyDuyPSXRuntime
@@ -503,7 +504,8 @@ return function(context)
             pendingDelete=nil
             session.pendingDelete=nil
         end
-        if not flags.PSXAutoDelete or #data.Pets<(data.MaxSlots or math.huge) then return false end
+        local capacity=tonumber(data.MaxSlots)
+        if not flags.PSXAutoDelete or not capacity or capacity<1 or #data.Pets<capacity then return false end
         if #data.Pets<=1 then return false end
         local rows=L.Shared.SortPets(data,table.clone(data.Pets))
         local ids={}
@@ -513,15 +515,18 @@ return function(context)
             if not pet.l and not equipped(data)[pet.uid] and not (data.HardcorePetsEquipped or {})[pet.uid]
                 and not dir.isGift and not L.Shared.IsInTransaction(game.Players.LocalPlayer) then
                 table.insert(ids,pet.uid)
-                if #ids>=options.PSXDeleteCount or #ids>=#data.Pets-1 then break end
+                break -- Exactly one eligible pet, regardless of legacy config.
             end
         end
         if #ids==0 then report("Delete","No removable pets at the end of inventory.");return false end
         pendingDelete={ids={}}
         session.pendingDelete=pendingDelete
+        local request=pendingDelete
         for _,uid in ipairs(ids) do pendingDelete.ids[uid]=true end
         local accepted,message=invoke("Delete Several Pets",ids)
-        if accepted~=true then pendingDelete=nil;session.pendingDelete=nil;report("Delete",message or "Deletion was not accepted.") end
+        if accepted==false and pendingDelete==request then
+            pendingDelete=nil;session.pendingDelete=nil;report("Delete",message or "Deletion was not accepted.")
+        end
         return true
     end
 
@@ -530,7 +535,7 @@ return function(context)
         local L=api()
         if not save() or not L.WorldCmds.CanDoAction() then return end
         if pendingHatch and verifyHatch() then return end
-        if deleteStep() then return end
+        if pendingDelete then return end
         local area=highestArea()
         runtime.area=area
         if not area then return end
@@ -548,6 +553,21 @@ return function(context)
         if flags.PSXFarm then farmStep(area,token) end
     end
     local function start()
+        if not deleteWorker then
+            -- Independent of walking/farm requests: watch the live account
+            -- capacity, while retaining native action and hatch safeguards.
+            deleteWorker=task.spawn(function()
+                while active do
+                    if flags.PSXAutoDelete or pendingDelete then
+                        local ok,problem=pcall(function()
+                            if api().WorldCmds.CanDoAction() and not pendingHatch then deleteStep() end
+                        end)
+                        report("DeleteWorker",not ok and tostring(problem) or nil)
+                    end
+                    task.wait(0.15)
+                end
+            end)
+        end
         if worker then return end
         worker=task.spawn(function()
             while active do
@@ -579,7 +599,7 @@ return function(context)
         end}
     end
     for id in pairs(options) do
-        features[id]={duy=function(value)options[id]=value;epoch+=1 end}
+        features[id]={duy=function(value)options[id]=id=="PSXDeleteCount" and 1 or value;epoch+=1 end}
     end
     return features
 end
