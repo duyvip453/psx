@@ -260,6 +260,14 @@ for id,value in pairs(settings.Defaults) do
     function control:Set(on) self.value=on end
     registry:Register(id,"toggle",control,function(on) settings[id].duy(on) end,{name=id,tab="Settings"})
 end
+-- Compatibility with saved launchers: the old count flag remains accepted,
+-- but is fixed at one and has no visible input anymore.
+do
+    local control={value=1}
+    function control:Set(_value) self.value=1 end
+    registry:Register("PSXDeleteCount","input",control,function()features.PSXDeleteCount.duy(1)end,
+        {name="Delete one pet when full",tab="Settings"})
+end
 local connections, registered = {}, {}
 local restoring = true
 local saveJob
@@ -898,7 +906,6 @@ createInput("PSXEggQuota","Hatch per zone",1,10000)
 createToggle("PSXAutoHatch","Auto Hatch")
 
 createSection("DELETE PETS")
-createInput("PSXDeleteCount","Delete from inventory end",1,1000)
 createToggle("PSXAutoDelete","Delete when full")
 
 -- Hoàn tất: đọc config đã lưu, áp launcher, hiện giao diện và tự lưu.
