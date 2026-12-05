@@ -915,7 +915,7 @@ local function createInput(id,caption,minimum,maximum)
         if not ok then input.Text=tostring(control.value) end
     end)
 end
-local function createDropdown(id,caption,values)
+local function createDropdown(id,caption,values,multiple)
     local slot=group(currentSection,id,0,0,320,56)
     slot.LayoutOrder=#currentSection:GetChildren()
     local captionLabel=text(slot,caption,4,4,174,48,true)
@@ -931,8 +931,13 @@ local function createDropdown(id,caption,values)
     menu.Position=UDim2.fromScale(0.5,0.5)
     menu.ZIndex=60
     menu.Visible=false
-    local control={value={features.Defaults[id]},options=values,multiSelect=false}
+    local control={value=multiple and table.clone(features.Defaults[id]) or {features.Defaults[id]},options=values,multiSelect=multiple==true}
     function control:Set(value)
+        if multiple then
+            local chosen=type(value)=="table"and value or {value}
+            for _,name in ipairs(chosen)do assert(table.find(values,name),"Invalid "..id)end
+            self.value=table.clone(chosen);label.Text=tostring(#chosen).." selected ▾";return
+        end
         local chosen=type(value)=="table" and value[1] or value
         assert(table.find(values,chosen),"Invalid "..id)
         self.value={chosen}
@@ -949,7 +954,12 @@ local function createDropdown(id,caption,values)
         local optionLabel=option:FindFirstChild("TextLabel")
         if optionLabel then optionLabel.ZIndex=62 end
         connections[#connections+1]=option.Activated:Connect(function()
-            registry:Set(id,value)
+            if multiple then
+                local chosen=table.clone(control.value)
+                local index=table.find(chosen,value)
+                if index then table.remove(chosen,index)else chosen[#chosen+1]=value end
+                registry:Set(id,chosen)
+            else registry:Set(id,value)end
             menu.Visible=false
         end)
     end
@@ -1032,6 +1042,8 @@ createSection("DELETE PETS")
 createToggle("PSXDeletePetWhenFull","Delete 1 pet when full")
 
 createSection("SETTINGS")
+createDropdown("PSXUpgradeList","Choose upgrades",{"Pet Strength","Pet Walkspeed","Player Walkspeed","More Diamonds","Pet Storage","Orb Pickup Distance"},true)
+createToggle("PSXAutoUpgrades","Auto Upgrades")
 createToggle("PSXFastPetMovement","Fast pet movement")
 createToggle("PSXAutoCollectOrbs","Auto Collect Orbs")
 
