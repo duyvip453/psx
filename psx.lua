@@ -3,9 +3,11 @@ return function(context)
     context = context or {}
     local features = {}
     local active = true
-    local flags = {PSXFarm=false, PSXAutoOpenZone=false, PSXAutoHatch=false, PSXAutoDelete=false}
+    local flags = {PSXFarm=false, PSXAutoOpenZone=false, PSXAutoHatch=false, PSXAutoDelete=false,PSXAutoUpgrades=false}
+    local upgradeIDs={"Pet Strength","Pet Walkspeed","Player Walkspeed","More Diamonds","Pet Storage","Orb Pickup Distance"}
     local options = {PSXFarmTeleport=true, PSXFarmTarget="Nearest", PSXEggType="Egg 2", PSXEggQuota=15, PSXDeleteCount=1}
     features.Defaults = {
+        PSXAutoUpgrades=false,PSXUpgradeList=table.clone(upgradeIDs),
         PSXFarm=false, PSXAutoOpenZone=false, PSXAutoHatch=false, PSXAutoDelete=false,
         PSXFarmTeleport=true, PSXFarmTarget="Nearest", PSXEggType="Egg 2",
         PSXEggQuota=15, PSXDeleteCount=1,
@@ -531,10 +533,48 @@ return function(context)
     end
 
     -- ==================== PSX WORKER / CLEANUP ====================
+    -- [PSX-UPGRADES] Một request/lượt; dùng giá/cấp thật từ Directory và Save.
+    local selectedUpgrades=table.clone(upgradeIDs)
+    local nextUpgrade=0
+    local upgradePending
+    local function upgradeStep()
+        if not flags.PSXAutoUpgrades or os.clock()<nextUpgrade then return end
+        nextUpgrade=os.clock()+3
+        local L=api()
+        local data=save()
+        if upgradePending then
+            if (data.Upgrades[upgradePending.id]or 0)>upgradePending.level then upgradePending=nil
+            elseif os.clock()<upgradePending.untilAt then return else upgradePending=nil end
+        end
+        for _,id in ipairs(selectedUpgrades)do
+            local dir=L.Directory.Upgrades[id]
+            local level=data.Upgrades[id]or 0
+            local price=dir and dir.prices[level+1]
+            if price and (data[dir.currency]or 0)>=price then
+                upgradePending={id=id,level=level,untilAt=os.clock()+10}
+                local accepted,message=invoke("Buy Upgrade",id)
+                if accepted~=true then
+                    upgradePending=nil;nextUpgrade=os.clock()+10
+                    report("Upgrades",tostring(message or "Upgrade purchase was not accepted."))
+                else report("Upgrades",nil)end
+                return
+            end
+        end
+    end
+    features.PSXUpgradeList={duy=function(values)
+        assert(type(values)=="table","PSXUpgradeList must be a list")
+        local chosen={}
+        for _,id in ipairs(values)do
+            assert(table.find(upgradeIDs,id),"Unknown upgrade ID: "..tostring(id))
+            if not table.find(chosen,id)then chosen[#chosen+1]=id end
+        end
+        selectedUpgrades=chosen;nextUpgrade=0
+    end}
     local function step()
         local L=api()
         if not save() or not L.WorldCmds.CanDoAction() then return end
         if pendingHatch and verifyHatch() then return end
+        upgradeStep()
         if pendingDelete then return end
         local area=highestArea()
         runtime.area=area
@@ -571,7 +611,7 @@ return function(context)
         if worker then return end
         worker=task.spawn(function()
             while active do
-                if flags.PSXFarm or flags.PSXAutoOpenZone or flags.PSXAutoHatch or flags.PSXAutoDelete or pendingHatch or pendingDelete or pendingArea then
+                if flags.PSXFarm or flags.PSXAutoOpenZone or flags.PSXAutoHatch or flags.PSXAutoDelete or flags.PSXAutoUpgrades or pendingHatch or pendingDelete or pendingArea then
                     local ok,problem=pcall(step)
                     report("Worker",not ok and tostring(problem) or nil)
                 end
@@ -617,7 +657,7 @@ return function(context)
         return {diamonds=data.Diamonds,coinName=currency,coins=data[currency],pets=pets,world=world}
     end
     -- ==================== PSX CONTROL LOGIC ====================
-    for _,id in ipairs({"PSXFarm","PSXAutoOpenZone","PSXAutoHatch","PSXAutoDelete"}) do
+    for _,id in ipairs({"PSXFarm","PSXAutoOpenZone","PSXAutoHatch","PSXAutoDelete","PSXAutoUpgrades"}) do
         features[id]={duy=function(on)
             flags[id]=on==true
             epoch+=1
