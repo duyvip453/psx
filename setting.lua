@@ -73,9 +73,11 @@ end
     local active=true
     local flags={PSXInfinityPetSpeed=false,PSXAutoCollectOrb=false}
     local features={Defaults={PSXInfinityPetSpeed=true,PSXAutoCollectOrb=true}}
-    local runtime={flags=flags,errors={},snaps=0,orbGroups=0}
+    local runtime={flags=flags,errors={},snaps=0,orbGroups=0,lootbagAttempts=0}
     env.DuyDuyPSXSettings=runtime
     local library,states,orbScript,collect,orbData
+    local lootbagScript,collectLootbag
+    local nextLootbagDiscovery=0
     local nextDiscovery=0
     local connections={}
     -- [SET-HATCH] Chỉ bỏ trình diễn; dữ liệu pet vẫn do server/Save cập nhật.
@@ -204,7 +206,39 @@ end
         end
     end
 
-    -- [SET-04] LIFECYCLE — one render callback; orb work only every 0.5s.
+    -- [SET-LOOTBAGS] Native Collect giữ ID/vị trí/tín hiệu thưởng; không tự tạo reward.
+    local function collectLootbagStep()
+        if not library or not library.WorldCmds.HasLoaded()then return end
+        local character=player.Character
+        if not character or not character:FindFirstChild("HumanoidRootPart")then return end
+        if not lootbagScript or not lootbagScript.Parent then
+            collectLootbag=nil
+            if os.clock()<nextLootbagDiscovery then return end
+            nextLootbagDiscovery=os.clock()+2
+            local scripts=player.PlayerScripts:FindFirstChild("Scripts")
+            local gameScripts=scripts and scripts:FindFirstChild("Game")
+            local nativeScript=gameScripts and gameScripts:FindFirstChild("Lootbags")
+            if not nativeScript or type(getsenv)~="function"then return end
+            local native=getsenv(nativeScript)
+            if not native or type(native.Collect)~="function"then return end
+            lootbagScript,collectLootbag=nativeScript,native.Collect
+        end
+        local folder=library.Things and library.Things:FindFirstChild("Lootbags")
+        if not folder then return end
+        local count=0
+        for _,bag in ipairs(folder:GetChildren())do
+            if not active or not flags.PSXAutoCollectOrb then break end
+            if bag:IsA("BasePart")and bag.Parent==folder and bag:GetAttribute("ID")
+                and bag:GetAttribute("ReadyForCollection")and not bag:GetAttribute("Collected")then
+                collectLootbag(bag)
+                runtime.lootbagAttempts+=1
+                count+=1
+                if count>=8 then break end
+            end
+        end
+    end
+
+    -- [SET-04] LIFECYCLE — one render callback; collection only every 0.5s.
     runService:BindToRenderStep(renderName,Enum.RenderPriority.Last.Value-1,function()
         if active and flags.PSXInfinityPetSpeed and states then checked("Speed",speedStep) end
     end)
@@ -216,7 +250,10 @@ end
         elapsed=0
         checked("Discovery",discover)
         checked("Hatch animation",installFastHatch)
-        if flags.PSXAutoCollectOrb then checked("Orbs",collectStep) end
+        if flags.PSXAutoCollectOrb then
+            checked("Orbs",collectStep)
+            checked("Lootbags",collectLootbagStep)
+        end
     end)
     function features.Stop()
         if not active then return end
