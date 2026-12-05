@@ -21,11 +21,13 @@ local env = getgenv()
 local launchConfig = env.DuyDuyPSXConfig
 env.DuyDuyPSXConfig = nil
 if type(launchConfig)~="table" then launchConfig = {} end
-local playMode=tostring(launchConfig.mode or (launchConfig.controls and launchConfig.controls.PSXMode) or DEFAULT_MODE):lower()
+local requestedMode=launchConfig.mode or (launchConfig.controls and launchConfig.controls.PSXMode) or DEFAULT_MODE
+if type(requestedMode)=="table"then requestedMode=requestedMode[1]end
+local playMode=tostring(requestedMode):lower()
 assert(playMode=="normal" or playMode=="kaitun","mode must be normal or kaitun")
 launchConfig.mode=playMode
 local RAW_BASE = "https://raw.githubusercontent.com/duyvip453/psx/main/"
-local moduleReload = "?reload="..tostring(os.time())
+local moduleReload = "?reload="..tostring(os.time()).."-"..game:GetService("HttpService"):GenerateGUID(false)
 -- Clear public names; old launcher/API names continue to resolve here.
 local controlNames={
     PSXAutoFarm="PSXFarm", PSXUseTeleport="PSXFarmTeleport",
@@ -199,14 +201,17 @@ local disk = state and state.configIO or {
     read=readfile, write=writefile, exists=isfile, mkdir=makefolder,
 }
 local savedMode
+local savedProfiles={}
 local function loadConfig()
     if type(disk.read)~="function" or type(disk.exists)~="function" then return {} end
     local ok, result = pcall(function()
         if not disk.exists(configPath) then return {} end
         local data = http:JSONDecode(disk.read(configPath))
-        assert(type(data)=="table" and data.version==1 and type(data.controls)=="table")
-        savedMode=data.mode
-        return normalizeControls(data.controls)
+        assert(type(data)=="table" and (data.version==1 or data.version==2))
+        if data.version==2 then savedProfiles=data.profiles or {}
+        elseif type(data.controls)=="table" then savedProfiles[data.mode or "kaitun"]=data.controls end
+        savedMode=playMode
+        return normalizeControls(savedProfiles[playMode] or {})
     end)
     if not ok then warn("[Duy Duy] Cannot read saved config; using defaults."); return {} end
     return result
@@ -221,7 +226,8 @@ local function writeConfig(values)
             pcall(disk.mkdir,"duy duy psx")
             pcall(disk.mkdir,configFolder)
         end
-        disk.write(configPath,http:JSONEncode({version=1,mode=playMode,controls=values}))
+        savedProfiles[playMode]=values
+        disk.write(configPath,http:JSONEncode({version=2,mode=playMode,profiles=savedProfiles}))
     end)
     if not ok then warn("[Duy Duy] Cannot write config file.") end
     return ok
@@ -286,6 +292,13 @@ features.PSXMode={duy=function(value)if applyMode then applyMode(value:lower()) 
 -- [UI-04] RUNTIME — thay bản cũ, auto-save, API và dọn UI/worker khi đóng
 local savedControls = loadConfig()
 local registry = createRegistry(nil)
+-- Mode chỉ điều khiển từ launcher/API; vẫn qua registry để giữ launcher cũ.
+do
+    local control={value={features.Defaults.PSXMode},options={"Normal","Kaitun"},multiSelect=false}
+    function control:Set(value)self.value={type(value)=="table" and value[1] or value}end
+    registry:Register("PSXMode","dropdown",control,function(value)features.PSXMode.duy(value)end,
+        {name="Play mode",tab="external"})
+end
 -- Setting controls are now visible at the bottom, using this same registry.
 -- Compatibility with saved launchers: the old count flag remains accepted,
 -- but is fixed at one and has no visible input anymore.
@@ -720,7 +733,10 @@ local function formatAmount(value)
 end
 local function refreshStats()
     if type(features.StatsSnapshot)~="function" then
-        hint.Text="Update psx.lua to display equipped pets."
+        informationLabels[1][1].Text="Diamonds: waiting for data"
+        informationLabels[1][2].Text="Coins: waiting for data"
+        hint.Text="Stats reader missing in this run. Reload the latest launcher."
+        controller.statsError="psx.lua in this run has no StatsSnapshot"
         return
     end
     local snapshot=features.StatsSnapshot()
@@ -766,9 +782,13 @@ connections[#connections+1]=game:GetService("RunService").Heartbeat:Connect(func
     statsElapsed+=dt
     if statsElapsed<1 then return end
     statsElapsed=0;statsBusy=true
-    local ok=pcall(refreshStats)
+    local ok,problem=pcall(refreshStats)
     statsBusy=false
-    if not ok and not controller.stopped then hint.Text="Waiting for PSX data..." end
+    if not ok and not controller.stopped then
+        hint.Text="Waiting for PSX data..."
+        if controller.statsError~=tostring(problem) then warn("[PSX stats] "..tostring(problem)) end
+        controller.statsError=tostring(problem)
+    elseif ok and type(features.StatsSnapshot)=="function" then controller.statsError=nil end
 end)
 
 -- Vùng chức năng; logic thực tế nằm trong psx.lua (GitHub: psx.lua).
@@ -939,14 +959,16 @@ end
 applyMode=function(mode)
     if mode==playMode then return end
     assert(mode=="normal" or mode=="kaitun","Invalid mode")
+    saveNow()
     -- Pause before changing the profile so no old task keeps running midway.
     for id in pairs(workerFlags) do registry:Set(id,false) end
     playMode=mode
     launchConfig.mode=mode
     surface.BackgroundTransparency=mode=="normal" and 1 or 0
-    if mode=="kaitun" then
-        for _,id in ipairs({"PSXAutoOpenZone","PSXDeletePetWhenFull","PSXAutoHatch","PSXAutoFarm"}) do registry:Set(id,true) end
-    end
+    local profile=normalizeControls(savedProfiles[mode] or {})
+    for id in pairs(workerFlags)do if profile[id]==nil then profile[id]=mode=="kaitun"end end
+    profile.PSXMode=mode=="normal" and "Normal" or "Kaitun"
+    registry:Apply(profile)
     scheduleSave()
 end
 local function finish()
@@ -971,20 +993,12 @@ local function finish()
                 end
             end
         end
-        if playMode=="normal" then
-            for id,kind in pairs(known) do
-                if kind=="toggle" and workerFlags[id] then
-                    merged[id]=false
-                end
-            end
-        end
         merged.PSXMode=playMode=="normal" and "Normal" or "Kaitun"
         registry:Apply(merged)
         local actions={}
         for _,action in ipairs(launchConfig.actions or {}) do
             local id=type(action)=="table" and action.set
             id=legacyNames[id] or id
-            if playMode=="normal" and id and workerFlags[id] then continue end
             actions[#actions+1]=action
         end
         registry:Run(actions)
@@ -1003,9 +1017,6 @@ end
 -- ============================================================================
 -- [UI-15] EDIT HERE: KHAI BÁO NÚT — logic cùng tên đặt trong psx.lua
 -- ==================== PSX CONTROLS ====================
-createSection("PLAY MODE")
-createDropdown("PSXMode","Play mode",{"Normal","Kaitun"})
-
 createSection("FARM")
 createDropdown("PSXBreakerPriority","Choose breaker by",{"Nearest","Highest HP","Lowest HP"})
 createToggle("PSXUseTeleport","Teleport movement")
