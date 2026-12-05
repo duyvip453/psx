@@ -234,10 +234,23 @@ local function writeConfig(values)
 end
 -- [UI-03] LOAD MODULES — chỉ tải/biên dịch file, không kiểm marker/phiên bản.
 -- Tải cả hai module trước khi dừng phiên cũ hoặc khởi tạo chức năng mới.
+local function fetchSource(url)
+    local fetch=request or http_request or (http and http.request)
+    if type(fetch)=="function"then
+        local response=fetch({Url=url,Method="GET",Headers={
+            ["Cache-Control"]="no-cache, no-store, max-age=0",["Pragma"]="no-cache",
+        }})
+        assert(type(response)=="table","HTTP request did not return a response")
+        local status=response.StatusCode or response.status_code
+        assert(status==200,"HTTP status "..tostring(status))
+        return response.Body or response.body
+    end
+    return game:HttpGet(url,false)
+end
 local function loadModule(name,providedSource)
     local source=providedSource
     if source==nil then
-        local ok,value=pcall(game.HttpGet,game,RAW_BASE..name..moduleReload)
+        local ok,value=pcall(fetchSource,RAW_BASE..name..moduleReload)
         if not ok then error("Cannot download "..name.."; previous session was left running",0) end
         source=value
     end
