@@ -78,6 +78,34 @@ end
     local library,states,orbScript,collect,orbData
     local nextDiscovery=0
     local connections={}
+    -- [SET-HATCH] Chỉ bỏ trình diễn; dữ liệu pet vẫn do server/Save cập nhật.
+    local hatchEnvironment,hatchOriginal,hatchReplacement,hatchSignalConnection
+    local suspendedHatchConnections={}
+    local function installFastHatch()
+        if hatchReplacement or not library or (library.Variables.OpeningEgg or 0)>0 then return end
+        local scripts=player.PlayerScripts:FindFirstChild("Scripts")
+        local gameScripts=scripts and scripts:FindFirstChild("Game")
+        local script=gameScripts and gameScripts:FindFirstChild("Open Eggs")
+        if not script or type(getsenv)~="function"or type(getconnections)~="function"then return end
+        local native=getsenv(script)
+        local original=native and native.OpenEgg
+        if type(original)~="function"then return end
+        local replacement=function(eggId,_pets)
+            if not active then return original(eggId,_pets)end
+            library.Signal.Fire("Opening Egg",eggId)
+            -- Native OpenEgg v19 kết thúc bằng Done Opening Egg với giá trị nil.
+            library.Signal.Fire("Done Opening Egg",nil)
+        end
+        local signal=library.Signal.Fired("Open Egg")
+        for _,connection in ipairs(getconnections(signal))do
+            if connection.Enabled and connection.Function==original then
+                connection:Disable();suspendedHatchConnections[#suspendedHatchConnections+1]=connection
+            end
+        end
+        hatchSignalConnection=signal:Connect(replacement)
+        native.OpenEgg=replacement
+        hatchEnvironment,hatchOriginal,hatchReplacement=native,original,replacement
+    end
     local renderName="DuyDuyPSXPetSpeed"
 
     -- [SET-01] NATIVE REFERENCES — retry loading, never scan all closures.
@@ -182,16 +210,23 @@ end
     end)
     local elapsed=0
     connections[#connections+1]=runService.Heartbeat:Connect(function(dt)
-        if not active or not (flags.PSXInfinityPetSpeed or flags.PSXAutoCollectOrb) then return end
+        if not active then return end
         elapsed+=dt
         if elapsed<0.5 then return end
         elapsed=0
         checked("Discovery",discover)
+        checked("Hatch animation",installFastHatch)
         if flags.PSXAutoCollectOrb then checked("Orbs",collectStep) end
     end)
     function features.Stop()
         if not active then return end
         active=false
+        if hatchEnvironment and hatchEnvironment.OpenEgg==hatchReplacement then hatchEnvironment.OpenEgg=hatchOriginal end
+        if hatchSignalConnection then hatchSignalConnection:Disconnect()end
+        for _,connection in ipairs(suspendedHatchConnections)do
+            if connection.Connected~=false then pcall(function()connection:Enable()end)end
+        end
+        table.clear(suspendedHatchConnections)
         for id in pairs(flags) do flags[id]=false end
         runService:UnbindFromRenderStep(renderName)
         for _,connection in ipairs(connections) do connection:Disconnect() end
