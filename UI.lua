@@ -314,12 +314,12 @@ do
 end
 -- Setting controls are now visible at the bottom, using this same registry.
 -- Compatibility with saved launchers: the old count flag remains accepted,
--- but is fixed at one and has no visible input anymore.
+-- but is fixed at three and has no visible input anymore.
 do
-    local control={value=1}
-    function control:Set(_value) self.value=1 end
-    registry:Register("PSXDeleteCount","input",control,function()features.PSXDeleteCount.duy(1)end,
-        {name="Delete one pet when full",tab="Settings"})
+    local control={value=3}
+    function control:Set(_value) self.value=3 end
+    registry:Register("PSXDeleteCount","input",control,function()features.PSXDeleteCount.duy(3)end,
+        {name="Delete 3 pets when full",tab="DELETE PETS"})
 end
 local connections, registered = {}, {}
 local restoring = true
@@ -518,7 +518,7 @@ createInput("PSXHatchPetsPerZone","Pets to hatch per zone",1,10000)
 createToggle("PSXAutoHatch","Auto Hatch")
 
 createSection("DELETE PETS")
-createToggle("PSXDeletePetWhenFull","Delete 1 pet when full")
+createToggle("PSXDeletePetWhenFull","Delete 3 pets when full")
 
 createSection("SETTINGS")
 createDropdown("PSXPotionList","Potions",{"Triple Coins","Triple Damage","Triple Diamonds","Super Lucky","Ultra Lucky"},true)
