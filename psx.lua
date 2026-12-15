@@ -201,10 +201,41 @@ return function(context)
             end
         end
     end
+    local function coordinateTeleport(area)
+        local L=api()
+        local dir=L.Directory.Areas[area]
+        if not dir or L.Variables.LoadingWorld or L.Variables.Teleporting then return false end
+        local token=epoch
+        if L.WorldCmds.Get()~=dir.world then
+            if not L.WorldCmds.Load(dir.world)then
+                report("Movement","Could not load world for coordinate travel to "..area)
+                return false
+            end
+        end
+        if not active or epoch~=token or not L.WorldCmds.HasLoaded()then return false end
+        local map=workspace:FindFirstChild("__MAP")
+        local points=map and map:FindFirstChild("Teleports")
+        local point=points and points:FindFirstChild(area)
+        local c,h,r=character()
+        if not c or not point or not point:IsA("BasePart")then
+            report("Movement","Waiting for the coordinate marker of "..area)
+            return false
+        end
+        local destination=point.CFrame+point.CFrame.UpVector*(h.HipHeight+r.Size.Y/2)
+        c:PivotTo(destination)
+        r.AssemblyLinearVelocity=Vector3.zero
+        r.AssemblyAngularVelocity=Vector3.zero
+        travelArea=area
+        runtime.travelMethod="coordinates"
+        runtime.travelDestination=area
+        report("Movement",nil)
+        return (r.Position-destination.Position).Magnitude<5
+    end
     local function nativeTeleport(area,useMenuOnly)
         local L = api()
         if L.Variables.LoadingWorld or L.Variables.Teleporting or os.clock()<nextNativeTeleport then return false end
         if not L.WorldCmds.HasTeleport(area) then
+            if options.PSXFarmTeleport then return coordinateTeleport(area)end
             report("Movement","Unlock the game's teleport for "..area.." before loading that map.")
             return false
         end
@@ -230,6 +261,16 @@ return function(context)
     local function ensureMap(area)
         local L = api()
         local dir = L.Directory.Areas[area]
+        if options.PSXFarmTeleport then
+            if L.Variables.LoadingWorld or L.Variables.Teleporting then return false end
+            if travelArea==area and L.WorldCmds.Get()==dir.world and L.WorldCmds.HasLoaded()then return true end
+            if L.WorldCmds.HasTeleport(area)then
+                local success=nativeTeleport(area,true)
+                if success then runtime.travelMethod="game";runtime.travelDestination=area end
+                return success
+            end
+            return coordinateTeleport(area)
+        end
         if L.WorldCmds.Get()~=dir.world then
             if not changeWorld(dir.world,epoch)then return false end
         end
@@ -1013,7 +1054,7 @@ return function(context)
         if not upgradeTrip then
             releaseTarget()
             -- Buy the closest affordable teleport, then use the native travel path.
-            local area=chooseTeleportLanding("Beach")
+            local area=options.PSXFarmTeleport and "Beach"or chooseTeleportLanding("Beach")
             if not area or not active or epoch~=token or not flags.PSXAutoUpgrades then return false end
             if not nativeTeleport(area,true)then
                 nextUpgrade=os.clock()+30
@@ -1189,7 +1230,11 @@ return function(context)
         end}
     end
     for id in pairs(options) do
-        features[id]={duy=function(value)options[id]=id=="PSXDeleteCount" and 3 or value;epoch+=1 end}
+        features[id]={duy=function(value)
+            options[id]=id=="PSXDeleteCount" and 3 or value
+            if id=="PSXFarmTeleport"then travelArea=nil end
+            epoch+=1
+        end}
     end
     return features
 end
