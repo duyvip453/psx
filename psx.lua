@@ -81,7 +81,7 @@ return function(context)
         local L = api()
         local best,worldOrder,areaOrder
         for name,dir in pairs(L.Directory.Areas) do
-            if not dir.isShop and not dir.hidden and L.RebornLock.AreaOpen(name)
+            if not dir.isShop and not dir.hidden and dir.mult~=0 and L.RebornLock.AreaOpen(name)
                 and L.WorldCmds.HasArea(name) and L.WorldCmds.HasAccess(dir.world) then
                 local order = L.Directory.Worlds[dir.world].worldOrder or 0
                 local position = dir.id or (dir.gate and dir.gate.cost) or 0
@@ -155,6 +155,9 @@ return function(context)
     end
     local travelArea
     local nextNativeTeleport=0
+    local deniedWorldTrips={}
+    local lastTravelWorld
+    local moveTo,routeFantasy,changeWorld
     local teleportRetry={}
     local walkJumpAt=os.clock()+math.random(20,40)
     local walkSwayAt=os.clock()+math.random(5,10)
@@ -213,6 +216,10 @@ return function(context)
             report("Movement","Native PSX Teleport function is unavailable.")
             return false
         end
+        local world=L.Directory.Areas[area].world
+        if L.WorldCmds.Get()~=world then
+            if not changeWorld(world,epoch)then return false end
+        end
         nextNativeTeleport=os.clock()+2
         local success,message = native.Teleport(area)
         if not success then report("Movement",message or "Native teleport did not confirm success.") end
@@ -223,6 +230,15 @@ return function(context)
     local function ensureMap(area)
         local L = api()
         local dir = L.Directory.Areas[area]
+        if L.WorldCmds.Get()~=dir.world then
+            if not changeWorld(dir.world,epoch)then return false end
+        end
+        if L.WorldCmds.Get()=="Fantasy" and dir.world=="Fantasy" and L.WorldCmds.HasLoaded()then
+            if not L.WorldCmds.HasTeleport(area)then
+                if flags.PSXFarm and not dir.isShop then chooseTeleportLanding(area)end
+                if not L.WorldCmds.HasTeleport(area)then return routeFantasy(area,epoch)end
+            end
+        end
         if L.WorldCmds.Get()~=dir.world or not L.WorldCmds.HasLoaded()
             or (not options.PSXFarmTeleport and travelArea~=area) then
             local landing=area
@@ -295,7 +311,7 @@ return function(context)
         end
         return best
     end
-    local function moveTo(point, token)
+    moveTo=function(point, token)
         local c,h,r = character()
         if not c or not active or epoch~=token then return false end
         if (r.Position-point).Magnitude<5 then return true end
@@ -402,11 +418,138 @@ return function(context)
         return false
     end
 
+    local function approachObject(object,token)
+        local part=object:IsA("BasePart")and object or object.PrimaryPart
+        if not part then return false end
+        local _,_,root=character()
+        if not root then return false end
+        local interactionRange=object:IsA("BasePart")and 25 or 10
+        if (root.Position-part.Position).Magnitude<=interactionRange then return true end
+        local c=game.Players.LocalPlayer.Character
+        local ray=RaycastParams.new()
+        ray.FilterType=Enum.RaycastFilterType.Exclude
+        ray.FilterDescendantsInstances={c,object,workspace.__THINGS.Pets}
+        ray.RespectCanCollide=true
+        local overlap=OverlapParams.new()
+        overlap.FilterType=Enum.RaycastFilterType.Exclude
+        overlap.FilterDescendantsInstances={c,workspace.__THINGS.Pets}
+        local choices={}
+        local approachRadius=object:IsA("BasePart")and 9 or 4.5
+        for i=0,15 do
+            local angle=i*math.pi/8
+            local p=part.Position+Vector3.new(math.cos(angle)*approachRadius,0,math.sin(angle)*approachRadius)
+            local floor=workspace:Raycast(p+Vector3.new(0,18,0),Vector3.new(0,-50,0),ray)
+            if floor and floor.Normal.Y>.85 then
+                local safe=true
+                for _,v in ipairs(workspace:GetPartBoundsInBox(CFrame.new(floor.Position+Vector3.new(0,3,0)),Vector3.new(5,5,5),overlap))do
+                    if v.CanCollide then safe=false;break end
+                end
+                if safe then choices[#choices+1]=floor.Position end
+            end
+        end
+        table.sort(choices,function(a,b)return (a-root.Position).Magnitude<(b-root.Position).Magnitude end)
+        for i=1,math.min(2,#choices)do
+            if moveTo(choices[i],token) and active and epoch==token
+                and (root.Position-part.Position).Magnitude<=interactionRange then return true end
+        end
+        return false
+    end
+    changeWorld=function(world,token)
+        local L=api()
+        local origin=L.WorldCmds.Get()
+        if origin~=lastTravelWorld then deniedWorldTrips={};lastTravelWorld=origin end
+        if deniedWorldTrips[world]==origin then return false end
+        if L.WorldCmds.Get()==world and L.WorldCmds.HasLoaded()then return true end
+        if L.Variables.LoadingWorld or not L.WorldCmds.HasAccess(world)then return false end
+        local map=workspace:FindFirstChild("__MAP")
+        local cannons=map and map:FindFirstChild("Cannons")
+        local _,_,root=character()
+        local best,distance
+        for _,cannon in ipairs(cannons and cannons:GetChildren()or{})do
+            if cannon.Name==world and cannon:IsA("BasePart")and root then
+                local d=(root.Position-cannon.Position).Magnitude
+                if not distance or d<distance then best=cannon;distance=d end
+            end
+        end
+        if not best then report("Movement","No native cannon to "..world.." in this map.");return false end
+        if L.WorldCmds.Get()=="Fantasy" and not routeFantasy("Fantasy Shop",token)then return false end
+        if not approachObject(best,token)then report("Movement","Cannot reach cannon to "..world);return false end
+        local scriptObject=game.Players.LocalPlayer.PlayerScripts.Scripts.Game:FindFirstChild("Cannons")
+        local native=scriptObject and getsenv(scriptObject)
+        if not native or type(native.Fire)~="function"then return false end
+        if not L.FFlags.Get(L.FFlags.Keys.Cannons) and not L.FFlags.CanBypass(game.Players.LocalPlayer)then
+            deniedWorldTrips[world]=origin
+            report("Movement","Native cannons are disabled by the game.")
+            return false
+        end
+        local accepted,message=invoke("Request Cannon Launch",world)
+        if accepted~=true then
+            deniedWorldTrips[world]=accepted==false and origin or nil
+            report("Movement",tostring(message or "Server denied cannon access to "..world))
+            return false
+        end
+        if not active or epoch~=token then return false end
+        native.Fire(best,game.Players.LocalPlayer)
+        local reached=active and epoch==token and L.WorldCmds.Get()==world and L.WorldCmds.HasLoaded()
+        if not reached then
+            deniedWorldTrips[world]=origin
+            report("Movement","Native cannon did not load "..world.."; upgrade trip deferred.")
+        end
+        return reached
+    end
+    routeFantasy=function(area,token)
+        local L=api()
+        if L.WorldCmds.Get()~="Fantasy" or not L.WorldCmds.HasLoaded()then return false end
+        local map=workspace.__MAP
+        local portals=map.Interactive:FindFirstChild("Portals")
+        local points=map:FindFirstChild("Teleports")
+        local _,_,root=character()
+        if not portals or not points or not root then return false end
+        local islands={}
+        for _,portal in ipairs(portals:GetChildren())do
+            local name=portal:GetAttribute("Area")
+            if name and name~="Fantasy Portals"then islands[name]=true end
+        end
+        local desired=area=="Heavens Gate"and "Heaven Island"or area
+        local region,nearest
+        for _,point in ipairs(points:GetChildren())do
+            if point:IsA("BasePart")and L.Directory.Areas[point.Name]then
+                local d=(root.Position-point.Position).Magnitude
+                if not nearest or d<nearest then region=point.Name;nearest=d end
+            end
+        end
+        if region=="Heavens Gate"then region="Heaven Island"end
+        if region==desired or not islands[region]and not islands[desired]then travelArea=area;return true end
+        local function takePortal(destination)
+            local selected,best
+            for _,portal in ipairs(portals:GetChildren())do
+                if portal:GetAttribute("Area")==destination and portal.PrimaryPart then
+                    local d=(root.Position-portal.PrimaryPart.Position).Magnitude
+                    if not best or d<best then selected=portal;best=d end
+                end
+            end
+            if not selected or not L.WorldCmds.HasArea(destination)or not approachObject(selected,token)then return false end
+            local native=getsenv(game.Players.LocalPlayer.PlayerScripts.Scripts.Game["Fantasy Portals"])
+            if type(native.Teleport)~="function"then return false end
+            native.Teleport(selected)
+            local landing=points:FindFirstChild(destination)
+            return active and epoch==token and landing and (root.Position-landing.Position).Magnitude<25
+        end
+        if islands[region]and not takePortal("Fantasy Portals")then return false end
+        if islands[desired]and not takePortal(desired)then return false end
+        travelArea=area
+        return true
+    end
+
     function runtime.Navigate(area,point)
         epoch+=1
         local token=epoch
         if not nativeTeleport(area) or not active or epoch~=token then return false end
         return moveTo(point,token)
+    end
+    function runtime.TravelTo(area)
+        epoch+=1
+        return ensureMap(area)
     end
     local function nativePetStates()
         if petStates then return petStates end
@@ -454,6 +597,13 @@ return function(context)
         local map=workspace:FindFirstChild("__MAP")
         local gates=map and map:FindFirstChild("Gates")
         local model=gates and gates:FindFirstChild(name)
+        if not model and api().WorldCmds.Get()=="Fantasy"then
+            if not routeFantasy("Fantasy Portals",token)then return false end
+            local portals=map.Interactive:FindFirstChild("Portals")
+            for _,portal in ipairs(portals and portals:GetChildren()or{})do
+                if portal:GetAttribute("Area")==name then return approachObject(portal,token)end
+            end
+        end
         local part=model and model:FindFirstChildWhichIsA("BasePart")
         local c,_,root=character()
         if not part or not c then report("Zone","Waiting for the "..name.." gate to load.");return false end
@@ -766,7 +916,8 @@ return function(context)
             report("Hatch",("%d/%d pets in %s. Farming until %s %s is available."):format(completed,options.PSXEggQuota,area,tostring(required),dir.currency))
             return false
         end
-        if not ensureMap(area) or epoch~=token then return true end
+        local hatchArea=L.Directory.Areas[area].world=="Fantasy"and "Fantasy Shop"or area
+        if not ensureMap(hatchArea) or epoch~=token then return true end
         local model
         for _,egg in ipairs(L.WorldCmds.GetAllEggs()) do if egg:GetAttribute("ID")==id then model=egg;break end end
         local center=model and model:FindFirstChild("Center")
@@ -892,6 +1043,11 @@ return function(context)
     end
     local function upgradeStep(token)
         if not flags.PSXAutoUpgrades then upgradeTrip=false;return false end
+        if api().WorldCmds.Get()~="Spawn" and deniedWorldTrips.Spawn==api().WorldCmds.Get()then
+            upgradeTrip=false
+            report("Upgrades","Waiting for Spawn access; continuing other activities.")
+            return false
+        end
         if upgradeTrip and os.clock()>=upgradeTripUntil then
             upgradeTrip=false;nextUpgrade=os.clock()+10
             report("Upgrades","Machine approach timed out; returning to farm.")
