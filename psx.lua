@@ -5,12 +5,12 @@ return function(context)
     local active = true
     local flags = {PSXFarm=false, PSXAutoOpenZone=false, PSXAutoHatch=false, PSXAutoDelete=false,PSXAutoUpgrades=false}
     local upgradeIDs={"Pet Strength","Pet Walkspeed","Player Walkspeed","More Diamonds","Pet Storage","Orb Pickup Distance"}
-    local options = {PSXFarmTeleport=true, PSXFarmTarget="Nearest", PSXEggType="Egg 2", PSXEggQuota=15, PSXDeleteCount=1}
+    local options = {PSXFarmTeleport=true, PSXFarmTarget="Nearest", PSXEggType="Egg 2", PSXEggQuota=15, PSXDeleteCount=3}
     features.Defaults = {
         PSXAutoUpgrades=false,PSXUpgradeList=table.clone(upgradeIDs),
         PSXFarm=false, PSXAutoOpenZone=false, PSXAutoHatch=false, PSXAutoDelete=false,
         PSXFarmTeleport=true, PSXFarmTarget="Nearest", PSXEggType="Egg 2",
-        PSXEggQuota=15, PSXDeleteCount=1,
+        PSXEggQuota=15, PSXDeleteCount=3,
     }
     local library
     local transport = {}
@@ -810,9 +810,9 @@ return function(context)
             local pet=rows[index]
             local dir=L.Directory.Pets[pet.id]
             if not pet.l and not equipped(data)[pet.uid] and not (data.HardcorePetsEquipped or {})[pet.uid]
-                and not dir.isGift and not L.Shared.IsInTransaction(game.Players.LocalPlayer) then
+                and dir and not dir.isGift and not L.Shared.IsInTransaction(game.Players.LocalPlayer) then
                 table.insert(ids,pet.uid)
-                break -- Exactly one eligible pet, regardless of legacy config.
+                if #ids>=math.min(3,#data.Pets-1) then break end
             end
         end
         if #ids==0 then report("Delete","No removable pets at the end of inventory.");return false end
@@ -1011,7 +1011,7 @@ return function(context)
         end}
     end
     for id in pairs(options) do
-        features[id]={duy=function(value)options[id]=id=="PSXDeleteCount" and 1 or value;epoch+=1 end}
+        features[id]={duy=function(value)options[id]=id=="PSXDeleteCount" and 3 or value;epoch+=1 end}
     end
     return features
 end
