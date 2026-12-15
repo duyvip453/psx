@@ -388,8 +388,13 @@ connections[#connections+1] = gui.Destroying:Connect(stop)
 -- [UI-05] NATIVE TEMPLATES — chờ giao diện game tải xong, lỗi có cleanup
 local macWindow
 local function buildUI()
-local MacLib=loadstring(game:HttpGet("https://github.com/biggaboy212/Maclib/releases/latest/download/maclib.txt"))()
+local macSource=state and state.maclibSource or game:HttpGet("https://github.com/biggaboy212/Maclib/releases/latest/download/maclib.txt")
+assert(not controller.stopped,"PSX UI initialization was replaced")
+-- Asset warming must not block the entire farm controller on a slow connection.
+macSource=macSource:gsub("ContentProvider:PreloadAsync%(assetList%)","task.spawn(function() pcall(function() ContentProvider:PreloadAsync(assetList) end) end)",1)
+local MacLib=assert(loadstring(macSource,"@MacLib"))()
 macWindow=MacLib:Window({Title="Duy Duy PSX",Subtitle="PSX",Size=UDim2.fromOffset(820,580),DragStyle=2,DisabledWindowControls={},ShowUserInfo=true,Keybind=Enum.KeyCode.RightControl,AcrylicBlur=false})
+if controller.stopped then macWindow:Unload();error("PSX UI initialization was replaced")end
 macWindow.onUnloaded(stop)
 local group=macWindow:TabGroup()
 local currentSection,currentTab
