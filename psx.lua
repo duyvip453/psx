@@ -523,12 +523,15 @@ return function(context)
         end
         if not target.roamRunUntil then
             target.roamRunUntil=now+5+math.random()*5
+            if not target.orbitSign or math.random()<0.2 then
+                target.orbitSign=math.random(0,1)==0 and -1 or 1
+            end
             runtime.farmRoamRuns=(runtime.farmRoamRuns or 0)+1
         end
         if now>=target.roamRunUntil then
             h:MoveTo(r.Position)
             target.roamDestination=nil
-            target.roamRestUntil=now+2+math.random()*2
+            target.roamRestUntil=now+3+math.random()*2
             target.roaming=false
             runtime.farmRoamPhase="rest"
             return
@@ -540,7 +543,12 @@ return function(context)
             if Vector2.new(delta.X,delta.Z).Magnitude>3 and now<(target.roamMoveUntil or 0)then return end
             target.roamDestination=nil
         end
-        target.roamAnchor=target.roamAnchor or r.Position
+        local center=pos.Position
+        local relative=r.Position-center
+        local currentRadius=Vector2.new(relative.X,relative.Z).Magnitude
+        target.orbitMinRadius=target.orbitMinRadius or targetRadius(model)+4
+        target.orbitRadius=target.orbitRadius or math.max(target.orbitMinRadius+1,currentRadius)
+        local currentAngle=math.atan2(relative.Z,relative.X)
         local ray=RaycastParams.new()
         ray.FilterType=Enum.RaycastFilterType.Exclude
         ray.FilterDescendantsInstances={c,workspace.__THINGS.Pets}
@@ -549,12 +557,13 @@ return function(context)
         overlap.FilterType=Enum.RaycastFilterType.Exclude
         overlap.FilterDescendantsInstances=ray.FilterDescendantsInstances
         for attempt=1,8 do
-            local angle=math.random()*math.pi*2
             local length=6+math.random()*4
-            local candidate=r.Position+Vector3.new(math.cos(angle)*length,0,math.sin(angle)*length)
-            if (candidate-target.roamAnchor).Magnitude<=9 then
+            local radius=math.max(target.orbitMinRadius,target.orbitRadius+(math.random()-0.5)*2)
+            local angle=currentAngle+target.orbitSign*math.min(0.45,length/math.max(radius,1))
+            local candidate=Vector3.new(center.X+math.cos(angle)*radius,r.Position.Y,center.Z+math.sin(angle)*radius)
+            if (candidate-r.Position).Magnitude<=12 then
                 local ground=workspace:Raycast(candidate+Vector3.new(0,4,0),Vector3.new(0,-12,0),ray)
-                if ground and ground.Normal.Y>0.85 and math.abs(ground.Position.Y+h.HipHeight+r.Size.Y/2-r.Position.Y)<2 then
+                if ground and ground.Normal.Y>0.97 and math.abs(ground.Position.Y+h.HipHeight+r.Size.Y/2-r.Position.Y)<0.75 then
                     local destination=ground.Position+Vector3.new(0,h.HipHeight+r.Size.Y/2,0)
                     local direction=destination-r.Position
                     local side=Vector3.new(-direction.Z,0,direction.X).Unit
@@ -568,23 +577,31 @@ return function(context)
                     for sample=1,3 do
                         local p=r.Position:Lerp(destination,sample/4)
                         local floor=workspace:Raycast(p+Vector3.new(0,1,0),Vector3.new(0,-7,0),ray)
-                        if not floor or floor.Normal.Y<0.85 then safe=false end
+                        if not floor or floor.Normal.Y<0.97 or math.abs(floor.Position.Y-ground.Position.Y)>0.75 then safe=false end
                     end
                     if safe and active and epoch==token and flags.PSXFarm then
                         h:MoveTo(destination)
                         target.roamDestination=destination
                         target.roamMoveUntil=now+2
-                        if math.random()<0.45 then
+                        if math.random()<0.09 then
                             h.Jump=true
                             h:ChangeState(Enum.HumanoidStateType.Jumping)
                         end
                         target.roaming=true
                         runtime.farmRoams=(runtime.farmRoams or 0)+1
+                        runtime.farmOrbitAngle=angle
                         return
                     end
                 end
             end
         end
+        -- A blocked arc is retried in the other direction, never through the object.
+        target.orbitSign=-target.orbitSign
+        h:MoveTo(r.Position)
+        target.roamRestUntil=now+3+math.random()*2
+        target.roamRunUntil=nil
+        target.roaming=false
+        runtime.farmRoamPhase="rest"
     end
     local function farmStep(area, token)
         local L=api()
