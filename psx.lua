@@ -157,7 +157,7 @@ return function(context)
     local teleportRetry={}
     local walkJumpAt=os.clock()+math.random(20,40)
     local walkSwayAt=os.clock()+math.random(5,10)
-    local function farmLanding(area)
+    local function chooseTeleportLanding(area)
         local L=api()
         local destination=L.Directory.Areas[area]
         local ceiling=destination.gate and destination.gate.cost or 0
@@ -223,7 +223,7 @@ return function(context)
             or (not options.PSXFarmTeleport and travelArea~=area) then
             local landing=area
             if not options.PSXFarmTeleport and flags.PSXFarm then
-                landing=farmLanding(area)
+                landing=chooseTeleportLanding(area)
                 if not landing then return false end
             end
             if not L.WorldCmds.HasTeleport(landing) then
@@ -791,9 +791,22 @@ return function(context)
     end
 
     -- ==================== PSX DELETE / NATIVE INVENTORY ORDER ====================
+    local nextDeleteAttempt=0
+    local function deletionTransactionBusy()
+        if context.inTransaction then return context.inTransaction() end
+        local getter=getcallbackvalue or getcallbackmember
+        assert(getter,"Transaction callback inspection is unavailable")
+        for _,name in ipairs({"Is In Booth Transaction","Is In Trade","Is In Generic Transaction"})do
+            local signal=api().Signal.Invoked(name)
+            local callback=getter(signal,"OnInvoke")
+            if callback and callback(game.Players.LocalPlayer.UserId)==true then return true end
+        end
+        return false
+    end
     local function deleteStep()
         local L=api()
         local data=save()
+        if not data or type(data.Pets)~="table" then return false end
         if pendingDelete then
             local remaining=false
             for _,pet in ipairs(data.Pets) do if pendingDelete.ids[pet.uid] then remaining=true;break end end
@@ -803,6 +816,7 @@ return function(context)
         end
         local capacity=tonumber(data.MaxSlots)
         if not flags.PSXAutoDelete or not capacity or capacity<1 or #data.Pets<capacity then return false end
+        if os.clock()<nextDeleteAttempt or deletionTransactionBusy()then return false end
         if #data.Pets<=1 then return false end
         local rows=L.Shared.SortPets(data,table.clone(data.Pets))
         local ids={}
@@ -810,7 +824,8 @@ return function(context)
             local pet=rows[index]
             local dir=L.Directory.Pets[pet.id]
             if not pet.l and not equipped(data)[pet.uid] and not (data.HardcorePetsEquipped or {})[pet.uid]
-                and dir and not dir.isGift and not L.Shared.IsInTransaction(game.Players.LocalPlayer) then
+                and (not pendingHatch or pendingHatch.before[pet.uid])
+                and dir and not dir.isGift then
                 table.insert(ids,pet.uid)
                 if #ids>=math.min(3,#data.Pets-1) then break end
             end
@@ -820,6 +835,7 @@ return function(context)
         session.pendingDelete=pendingDelete
         local request=pendingDelete
         for _,uid in ipairs(ids) do pendingDelete.ids[uid]=true end
+        nextDeleteAttempt=os.clock()+2
         local accepted,message=invoke("Delete Several Pets",ids)
         if accepted==false and pendingDelete==request then
             pendingDelete=nil;session.pendingDelete=nil;report("Delete",message or "Deletion was not accepted.")
@@ -841,8 +857,9 @@ return function(context)
         end
         if not upgradeTrip then
             releaseTarget()
-            -- Luôn dùng teleport native trước khi lấy model máy; không mua teleport.
-            local area=L.WorldCmds.HasTeleport("Forest")and "Forest"or "Shop"
+            -- Buy the closest affordable teleport, then use the native travel path.
+            local area=chooseTeleportLanding("Forest")
+            if not area or not active or epoch~=token or not flags.PSXAutoUpgrades then return false end
             if not nativeTeleport(area)then return false end
             if not active or epoch~=token or not flags.PSXAutoUpgrades then return false end
             upgradeTrip=true
@@ -937,13 +954,15 @@ return function(context)
     end
     local function start()
         if not deleteWorker then
-            -- Independent of walking/farm requests: watch the live account
-            -- capacity, while retaining native action and hatch safeguards.
+            -- Watch capacity independently from movement and hatch scheduling.
             deleteWorker=task.spawn(function()
                 while active do
                     if flags.PSXAutoDelete or pendingDelete then
                         local ok,problem=pcall(function()
-                            if api().WorldCmds.CanDoAction() and not pendingHatch then deleteStep() end
+                            if api().Loaded then
+                                if pendingHatch then verifyHatch() end
+                                deleteStep()
+                            end
                         end)
                         report("DeleteWorker",not ok and tostring(problem) or nil)
                     end
