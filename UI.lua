@@ -377,6 +377,7 @@ local function stop()
     for _,id in ipairs(registered) do registry:Unregister(id) end
     table.clear(registered)
     gui:Destroy()
+    if controller.window then controller.window:Unload()end
 end
 controller.Stop = stop
 env.DuyDuyPSXController = controller
@@ -386,23 +387,28 @@ connections[#connections+1] = gui.Destroying:Connect(stop)
 
 -- ============================================================================
 -- [UI-05] NATIVE TEMPLATES — chờ giao diện game tải xong, lỗi có cleanup
-local macWindow
+local rayWindow
 local function buildUI()
-local macSource=state and state.maclibSource or game:HttpGet("https://github.com/biggaboy212/Maclib/releases/latest/download/maclib.txt")
+local raySource=state and state.rayfieldSource or game:HttpGet("https://sirius.menu/gen2")
 assert(not controller.stopped,"PSX UI initialization was replaced")
--- Asset warming must not block the entire farm controller on a slow connection.
-macSource=macSource:gsub("ContentProvider:PreloadAsync%(assetList%)","task.spawn(function() pcall(function() ContentProvider:PreloadAsync(assetList) end) end)",1)
-local MacLib=assert(loadstring(macSource,"@MacLib"))()
-macWindow=MacLib:Window({Title="Duy Duy PSX",Subtitle="PSX",Size=UDim2.fromOffset(820,580),DragStyle=2,DisabledWindowControls={},ShowUserInfo=true,Keybind=Enum.KeyCode.RightControl,AcrylicBlur=false})
-if controller.stopped then macWindow:Unload();error("PSX UI initialization was replaced")end
-macWindow.onUnloaded(stop)
-local group=macWindow:TabGroup()
-local currentSection,currentTab
+local Rayfield=assert(loadstring(raySource,"@Rayfield"))()
+rayWindow=Rayfield:CreateWindow({name="Duy Duy PSX",subtitle="PSX",sidebarLayout=true,showName="PSX",configuration={autoSave=false,autoLoad=false}})
+if controller.stopped then rayWindow:Unload();error("PSX UI initialization was replaced")end
+local originalUnload=rayWindow.Unload
+local unloading=false
+function rayWindow:Unload()
+    if unloading then return end
+    unloading=true
+    stop()
+    originalUnload(self)
+end
+local currentTab,currentTabName
+controller.widgets={}
 local function resize() end
 local pg=player:WaitForChild("PlayerGui")
 local function createSection(caption)
-    currentTab=group:Tab({Name=caption})
-    currentSection=currentTab:Section({Side="Left"})
+    currentTabName=caption
+    currentTab=rayWindow:CreateTab({name=caption})
     if caption=="FARM" then currentTab:Select() end
 end
 local function bind(id,kind,caption,values,multiple,minimum,maximum)
@@ -417,32 +423,33 @@ local function bind(id,kind,caption,values,multiple,minimum,maximum)
         else self.value=value end
         if widget then
             busy=true
-            if kind=="toggle" then widget:UpdateState(self.value)
-            elseif kind=="input" then widget:UpdateText(tostring(self.value))
-            else widget:UpdateSelection(multiple and self.value or self.value[1]) end
+            if kind=="input" then widget:Set(tostring(self.value),true)
+            elseif kind=="dropdown" then widget:Set(multiple and self.value or self.value[1],true)
+            else widget:Set(self.value,true) end
             busy=false
         end
     end
-    registry:Register(id,kind,c,function(value) features[id].duy(value,features) end,{name=caption,tab=caption})
+    registry:Register(id,kind,c,function(value) features[id].duy(value,features) end,{name=caption,tab=currentTabName})
     registered[#registered+1]=id
     local function changed(value)
         if busy or restoring then return end
-        if multiple then
-            local list={}
-            for name,selected in pairs(value)do if selected then list[#list+1]=name end end
-            value=list
-        end
         registry:Set(id,value)
     end
-    if kind=="toggle" then widget=currentSection:Toggle({Name=caption,Default=false,Callback=changed},id)
-    elseif kind=="input" then widget=currentSection:Input({Name=caption,Placeholder=tostring(c.value or ""),AcceptedCharacters="Numeric",Callback=changed},id)
-    else widget=currentSection:Dropdown({Name=caption,Options=values,Multi=multiple==true,Required=not multiple,Default=multiple and {} or 1,Callback=changed},id) end
+    if kind=="toggle" then widget=currentTab:CreateToggle({name=caption,value=false,callback=changed,flag=id,forgetState=true})
+    elseif kind=="input" then widget=currentTab:CreateInput({name=caption,value=tostring(c.value or minimum),numeric=true,min=minimum,max=maximum,callback=changed,flag=id,forgetState=true})
+    else widget=currentTab:CreateDropdown({name=caption,options=values,multiSelect=multiple==true,value=multiple and {} or values[1],callback=changed,flag=id,forgetState=true}) end
+    controller.widgets[id]=widget
 end
 local function createToggle(id,caption)bind(id,"toggle",caption)end
 local function createInput(id,caption,min,max)bind(id,"input",caption,nil,false,min,max)end
 local function createDropdown(id,caption,values,multiple)bind(id,"dropdown",caption,values,multiple)end
-controller.window=macWindow
-connections[#connections+1]=gui.Destroying:Connect(function()if macWindow then macWindow:Unload();macWindow=nil end end)
+controller.window=rayWindow
+controller.uiLibrary="Rayfield Gen2"
+connections[#connections+1]=gui.Destroying:Connect(function()
+    local window=rayWindow
+    rayWindow=nil
+    if window then window:Unload()end
+end)
 
 -- [UI-14] STARTUP CONFIG — gộp saved/launcher trước khi kích hoạt nút
 applyMode=function(mode)
