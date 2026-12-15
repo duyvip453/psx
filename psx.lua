@@ -81,10 +81,10 @@ return function(context)
         local L = api()
         local best,worldOrder,areaOrder
         for name,dir in pairs(L.Directory.Areas) do
-            if not dir.isShop and not dir.hidden and dir.gate and L.RebornLock.AreaOpen(name)
+            if not dir.isShop and not dir.hidden and L.RebornLock.AreaOpen(name)
                 and L.WorldCmds.HasArea(name) and L.WorldCmds.HasAccess(dir.world) then
                 local order = L.Directory.Worlds[dir.world].worldOrder or 0
-                local position = dir.gate.cost or 0
+                local position = dir.id or (dir.gate and dir.gate.cost) or 0
                 if not best or order>worldOrder or order==worldOrder and position>areaOrder then
                     best,worldOrder,areaOrder = name,order,position
                 end
@@ -154,6 +154,7 @@ return function(context)
         return true
     end
     local travelArea
+    local nextNativeTeleport=0
     local teleportRetry={}
     local walkJumpAt=os.clock()+math.random(20,40)
     local walkSwayAt=os.clock()+math.random(5,10)
@@ -199,6 +200,7 @@ return function(context)
     end
     local function nativeTeleport(area)
         local L = api()
+        if L.Variables.LoadingWorld or L.Variables.Teleporting or os.clock()<nextNativeTeleport then return false end
         if not L.WorldCmds.HasTeleport(area) then
             report("Movement","Unlock the game's teleport for "..area.." before loading that map.")
             return false
@@ -211,9 +213,11 @@ return function(context)
             report("Movement","Native PSX Teleport function is unavailable.")
             return false
         end
+        nextNativeTeleport=os.clock()+2
         local success,message = native.Teleport(area)
         if not success then report("Movement",message or "Native teleport did not confirm success.") end
-        if success==true then travelArea=area end
+        if success==true then travelArea=area;report("Movement",nil)
+        else nextNativeTeleport=os.clock()+3 end
         return success==true
     end
     local function ensureMap(area)
@@ -860,7 +864,11 @@ return function(context)
             -- Buy the closest affordable teleport, then use the native travel path.
             local area=chooseTeleportLanding("Forest")
             if not area or not active or epoch~=token or not flags.PSXAutoUpgrades then return false end
-            if not nativeTeleport(area)then return false end
+            if not nativeTeleport(area)then
+                nextUpgrade=os.clock()+30
+                report("Upgrades","Upgrade trip deferred; native teleport could not reach "..area)
+                return false
+            end
             if not active or epoch~=token or not flags.PSXAutoUpgrades then return false end
             upgradeTrip=true
             upgradeTripUntil=os.clock()+150
