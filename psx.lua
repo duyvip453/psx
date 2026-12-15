@@ -201,7 +201,7 @@ return function(context)
             end
         end
     end
-    local function nativeTeleport(area)
+    local function nativeTeleport(area,useMenuOnly)
         local L = api()
         if L.Variables.LoadingWorld or L.Variables.Teleporting or os.clock()<nextNativeTeleport then return false end
         if not L.WorldCmds.HasTeleport(area) then
@@ -217,7 +217,7 @@ return function(context)
             return false
         end
         local world=L.Directory.Areas[area].world
-        if L.WorldCmds.Get()~=world then
+        if L.WorldCmds.Get()~=world and not useMenuOnly then
             if not changeWorld(world,epoch)then return false end
         end
         nextNativeTeleport=os.clock()+2
@@ -1013,9 +1013,9 @@ return function(context)
         if not upgradeTrip then
             releaseTarget()
             -- Buy the closest affordable teleport, then use the native travel path.
-            local area=chooseTeleportLanding("Forest")
+            local area=chooseTeleportLanding("Beach")
             if not area or not active or epoch~=token or not flags.PSXAutoUpgrades then return false end
-            if not nativeTeleport(area)then
+            if not nativeTeleport(area,true)then
                 nextUpgrade=os.clock()+30
                 report("Upgrades","Upgrade trip deferred; native teleport could not reach "..area)
                 return false
@@ -1043,11 +1043,6 @@ return function(context)
     end
     local function upgradeStep(token)
         if not flags.PSXAutoUpgrades then upgradeTrip=false;return false end
-        if api().WorldCmds.Get()~="Spawn" and deniedWorldTrips.Spawn==api().WorldCmds.Get()then
-            upgradeTrip=false
-            report("Upgrades","Waiting for Spawn access; continuing other activities.")
-            return false
-        end
         if upgradeTrip and os.clock()>=upgradeTripUntil then
             upgradeTrip=false;nextUpgrade=os.clock()+10
             report("Upgrades","Machine approach timed out; returning to farm.")
