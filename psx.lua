@@ -153,6 +153,50 @@ return function(context)
         -- rather than sending the same potentially successful purchase again.
         return true
     end
+    local travelArea
+    local teleportRetry={}
+    local walkJumpAt=os.clock()+math.random(20,40)
+    local walkSwayAt=os.clock()+math.random(5,10)
+    local function farmLanding(area)
+        local L=api()
+        local destination=L.Directory.Areas[area]
+        local ceiling=destination.gate and destination.gate.cost or 0
+        local candidates={}
+        for name,entry in pairs(L.Directory.Areas)do
+            local order=entry.gate and entry.gate.cost or -1
+            if entry.world==destination.world and not entry.hidden
+                and L.RebornLock.AreaOpen(name) and L.WorldCmds.HasArea(name)
+                and (name==area or order<=ceiling) then
+                candidates[#candidates+1]={name=name,order=order,price=tonumber(entry.teleportPrice)}
+            end
+        end
+        table.sort(candidates,function(a,b)
+            if a.name==area then return b.name~=area end
+            if b.name==area then return false end
+            if a.order~=b.order then return a.order>b.order end
+            return a.name<b.name
+        end)
+        for _,entry in ipairs(candidates)do
+            if L.WorldCmds.HasTeleport(entry.name)then return entry.name end
+            local data=save()
+            if entry.price and entry.price>=0 and (data.Diamonds or 0)>=entry.price
+                and os.clock()>=(teleportRetry[entry.name] or 0) then
+                teleportRetry[entry.name]=os.clock()+30
+                local ok,message=invoke("Buy Teleport Area",entry.name)
+                if ok==true then
+                    local untilAt=os.clock()+3
+                    repeat
+                        if L.WorldCmds.HasTeleport(entry.name)then report("TeleportPurchase",nil);return entry.name end
+                        task.wait(0.1)
+                    until not active or os.clock()>=untilAt
+                    -- Wait for ownership before issuing any other purchase.
+                    return nil
+                end
+                if ok~=false then return nil end
+                report("TeleportPurchase",tostring(message or "Teleport purchase rejected."))
+            end
+        end
+    end
     local function nativeTeleport(area)
         local L = api()
         if not L.WorldCmds.HasTeleport(area) then
@@ -169,12 +213,36 @@ return function(context)
         end
         local success,message = native.Teleport(area)
         if not success then report("Movement",message or "Native teleport did not confirm success.") end
+        if success==true then travelArea=area end
         return success==true
     end
     local function ensureMap(area)
         local L = api()
         local dir = L.Directory.Areas[area]
-        if L.WorldCmds.Get()~=dir.world or not L.WorldCmds.HasLoaded() then return nativeTeleport(area) end
+        if L.WorldCmds.Get()~=dir.world or not L.WorldCmds.HasLoaded()
+            or (not options.PSXFarmTeleport and travelArea~=area) then
+            local landing=area
+            if not options.PSXFarmTeleport and flags.PSXFarm then
+                landing=farmLanding(area)
+                if not landing then return false end
+            end
+            if not L.WorldCmds.HasTeleport(landing) then
+                local map=workspace:FindFirstChild("__MAP")
+                local points=map and map:FindFirstChild("Teleports")
+                local destination=L.WorldCmds.Get()==dir.world and points and points:FindFirstChild(area)
+                local nearest
+                for name,entry in pairs(L.Directory.Areas)do
+                    if entry.world==dir.world and L.WorldCmds.HasTeleport(name)then
+                        local part=points and points:FindFirstChild(name)
+                        local distance=destination and part and (part.Position-destination.Position).Magnitude or math.huge
+                        if not nearest or distance<nearest then landing=name;nearest=distance end
+                    end
+                end
+            end
+            local success=nativeTeleport(landing)
+            if success then travelArea=area end
+            return success
+        end
         return true
     end
 
@@ -233,15 +301,109 @@ return function(context)
             r.AssemblyLinearVelocity=Vector3.zero
             return true
         end
-        h:MoveTo(desired)
-        local untilTime = os.clock()+10
-        repeat
-            task.wait(0.15)
-            if not active or epoch~=token or not c.Parent then h:MoveTo(r.Position);return false end
-        until (r.Position-desired).Magnitude<5 or os.clock()>=untilTime
-        return (r.Position-desired).Magnitude<5
+        local function valid()
+            return active and epoch==token and c.Parent and h.Health>0
+                and game.Players.LocalPlayer.Character==c
+        end
+        local deadline=os.clock()+math.clamp((r.Position-point).Magnitude/math.max(h.WalkSpeed,1)*2+10,30,120)
+        local function waypointReached(position)
+            local delta=r.Position-position
+            return Vector2.new(delta.X,delta.Z).Magnitude<2.5 and math.abs(delta.Y)<7
+        end
+        for attempt=1,4 do
+            if not valid() then break end
+            local path=game:GetService("PathfindingService"):CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=true,WaypointSpacing=4})
+            local ok=pcall(function()path:ComputeAsync(r.Position,point)end)
+            if not valid() then path:Destroy();break end
+            if not ok or path.Status~=Enum.PathStatus.Success then
+                path:Destroy();report("Movement","No walkable path to the destination.");break
+            end
+            local blocked=false
+            local index=1
+            local connection=path.Blocked:Connect(function(i)if i>=index then blocked=true end end)
+            local waypoints=path:GetWaypoints()
+            for i,waypoint in ipairs(waypoints)do
+                index=i
+                if not valid() or blocked or os.clock()>=deadline then break end
+                local positions={waypoint.Position}
+                local following=waypoints[i+1]
+                if following and os.clock()>=walkSwayAt and waypoint.Action~=Enum.PathWaypointAction.Jump
+                    and following.Action~=Enum.PathWaypointAction.Jump then
+                    walkSwayAt=os.clock()+math.random(5,10)
+                    local direction=following.Position-r.Position
+                    direction=Vector3.new(direction.X,0,direction.Z)
+                    if direction.Magnitude>5 then
+                        local sideways=Vector3.new(-direction.Z,0,direction.X).Unit
+                        local side=math.random(0,1)==0 and -1 or 1
+                        local proposed=waypoint.Position+sideways*side*(2.5+math.random()*1.5)
+                        local ray=RaycastParams.new()
+                        ray.FilterType=Enum.RaycastFilterType.Exclude
+                        ray.FilterDescendantsInstances={c,workspace.__THINGS.Pets}
+                        ray.RespectCanCollide=true
+                        local ground=workspace:Raycast(proposed+Vector3.new(0,6,0),Vector3.new(0,-12,0),ray)
+                        if ground and ground.Normal.Y>0.85 and math.abs(ground.Position.Y-waypoint.Position.Y)<2 then
+                            local candidate=ground.Position
+                            local safe=true
+                            local overlap=OverlapParams.new()
+                            overlap.FilterType=Enum.RaycastFilterType.Exclude
+                            overlap.FilterDescendantsInstances=ray.FilterDescendantsInstances
+                            for _,part in ipairs(workspace:GetPartBoundsInBox(CFrame.new(candidate+Vector3.new(0,3,0)),Vector3.new(5,5,5),overlap))do
+                                if part.CanCollide then safe=false;break end
+                            end
+                            for _,segment in ipairs({{r.Position-Vector3.new(0,h.HipHeight+r.Size.Y/2,0),candidate},{candidate,waypoint.Position}})do
+                                for offset=-2,2,2 do
+                                    local start=segment[1]+Vector3.new(0,3,0)+sideways*offset
+                                    if workspace:Raycast(start,segment[2]-segment[1],ray)then safe=false end
+                                end
+                                for sample=1,3 do
+                                    local p=segment[1]:Lerp(segment[2],sample/4)
+                                    local floor=workspace:Raycast(p+Vector3.new(0,3,0),Vector3.new(0,-6,0),ray)
+                                    if not floor or floor.Normal.Y<0.85 then safe=false end
+                                end
+                            end
+                            if safe then
+                                table.insert(positions,1,candidate)
+                                runtime.walkDetours=(runtime.walkDetours or 0)+1
+                            end
+                        end
+                    end
+                end
+                for _,position in ipairs(positions)do
+                if not valid() or blocked or os.clock()>=deadline then break end
+                if not waypointReached(position) then
+                    if waypoint.Action==Enum.PathWaypointAction.Jump then h.Jump=true end
+                    h:MoveTo(position)
+                    local last=r.Position
+                    local progressAt=os.clock()
+                    local waypointDeadline=os.clock()+math.max(3,(r.Position-position).Magnitude/math.max(h.WalkSpeed,1)*2+2)
+                    repeat
+                        task.wait(0.1)
+                        if valid() and os.clock()>=walkJumpAt then
+                            if h.FloorMaterial~=Enum.Material.Air and h.MoveDirection.Magnitude>0 then
+                                h.Jump=true
+                                walkJumpAt=os.clock()+math.random(20,40)
+                            end
+                        end
+                        if (r.Position-last).Magnitude>0.6 then last=r.Position;progressAt=os.clock()end
+                        if os.clock()-progressAt>1.5 or os.clock()>waypointDeadline then blocked=true end
+                    until not valid() or blocked or os.clock()>=deadline or waypointReached(position)
+                end
+                end
+            end
+            connection:Disconnect();path:Destroy()
+            if valid() and (r.Position-desired).Magnitude<5 then report("Movement",nil);return true end
+            if os.clock()>=deadline then break end
+        end
+        if c.Parent then h:MoveTo(r.Position)end
+        return false
     end
 
+    function runtime.Navigate(area,point)
+        epoch+=1
+        local token=epoch
+        if not nativeTeleport(area) or not active or epoch~=token then return false end
+        return moveTo(point,token)
+    end
     local function nativePetStates()
         if petStates then return petStates end
         assert(getconnections and debug.getupvalues, "Executor needs getconnections/debug.getupvalues")
@@ -263,6 +425,10 @@ return function(context)
     -- ==================== PSX FARM ====================
     local function releaseTarget()
         if not target then return end
+        if target.roaming then
+            local _,h,r=character()
+            if h and r then h:MoveTo(r.Position)end
+        end
         local old=target
         target=nil
         local ok,result=pcall(invoke,"Leave Coin",old.id,old.pets)
@@ -314,6 +480,112 @@ return function(context)
         return active and epoch==token and flags.PSXAutoOpenZone and part.Parent~=nil
             and arrivedRoot~=nil and (arrivedRoot.Position-interaction).Magnitude<=30
     end
+    local potionNames={"Triple Coins","Triple Damage","Triple Diamonds","Super Lucky","Ultra Lucky"}
+    local potionSelection={}
+    local potionRetry={}
+    features.Defaults.PSXAutoUsePotion=false
+    features.Defaults.PSXPotionList={}
+    features.PSXAutoUsePotion={duy=function(on) flags.PSXAutoUsePotion=on==true end}
+    features.PSXPotionList={duy=function(values)
+        local selected={}
+        for _,name in ipairs(values)do
+            assert(table.find(potionNames,name),"Unknown potion: "..tostring(name))
+            selected[name]=true
+        end
+        potionSelection=selected
+    end}
+    local function usePotions(activity)
+        if not flags.PSXAutoUsePotion then return end
+        local data=save()
+        for name in pairs(potionSelection)do
+            local luck=name=="Super Lucky" or name=="Ultra Lucky"
+            if (luck and activity=="hatch" or not luck and activity=="farm")
+                and (tonumber((data.BoostsInventory or {})[name]) or 0)>0
+                and (tonumber((data.Boosts or {})[name]) or 0)<=0
+                and os.clock()>=(potionRetry[name] or 0) then
+                potionRetry[name]=os.clock()+10
+                fire("Activate Boost",name)
+            end
+        end
+    end
+    local function roamWhileFarming(model,token)
+        if options.PSXFarmTeleport or not flags.PSXFarm or not target or not target.started
+            or not active or epoch~=token or pendingHatch or pendingDelete then return end
+        local c,h,r=character()
+        local pos=model:FindFirstChild("POS")
+        if not c or not pos then return end
+        local now=os.clock()
+        if target.roamRestUntil then
+            runtime.farmRoamPhase="rest"
+            if now<target.roamRestUntil then return end
+            target.roamRestUntil=nil
+            target.roamRunUntil=nil
+        end
+        if not target.roamRunUntil then
+            target.roamRunUntil=now+5+math.random()*5
+            runtime.farmRoamRuns=(runtime.farmRoamRuns or 0)+1
+        end
+        if now>=target.roamRunUntil then
+            h:MoveTo(r.Position)
+            target.roamDestination=nil
+            target.roamRestUntil=now+2+math.random()*2
+            target.roaming=false
+            runtime.farmRoamPhase="rest"
+            return
+        end
+        runtime.farmRoamPhase="run"
+        if h.FloorMaterial==Enum.Material.Air then return end
+        if target.roamDestination then
+            local delta=r.Position-target.roamDestination
+            if Vector2.new(delta.X,delta.Z).Magnitude>3 and now<(target.roamMoveUntil or 0)then return end
+            target.roamDestination=nil
+        end
+        target.roamAnchor=target.roamAnchor or r.Position
+        local ray=RaycastParams.new()
+        ray.FilterType=Enum.RaycastFilterType.Exclude
+        ray.FilterDescendantsInstances={c,workspace.__THINGS.Pets}
+        ray.RespectCanCollide=true
+        local overlap=OverlapParams.new()
+        overlap.FilterType=Enum.RaycastFilterType.Exclude
+        overlap.FilterDescendantsInstances=ray.FilterDescendantsInstances
+        for attempt=1,8 do
+            local angle=math.random()*math.pi*2
+            local length=6+math.random()*4
+            local candidate=r.Position+Vector3.new(math.cos(angle)*length,0,math.sin(angle)*length)
+            if (candidate-target.roamAnchor).Magnitude<=9 then
+                local ground=workspace:Raycast(candidate+Vector3.new(0,4,0),Vector3.new(0,-12,0),ray)
+                if ground and ground.Normal.Y>0.85 and math.abs(ground.Position.Y+h.HipHeight+r.Size.Y/2-r.Position.Y)<2 then
+                    local destination=ground.Position+Vector3.new(0,h.HipHeight+r.Size.Y/2,0)
+                    local direction=destination-r.Position
+                    local side=Vector3.new(-direction.Z,0,direction.X).Unit
+                    local safe=true
+                    for _,part in ipairs(workspace:GetPartBoundsInBox(CFrame.new(ground.Position+Vector3.new(0,3,0)),Vector3.new(5,5,5),overlap))do
+                        if part.CanCollide then safe=false;break end
+                    end
+                    for offset=-2,2,2 do
+                        if workspace:Raycast(r.Position+side*offset,direction,ray)then safe=false end
+                    end
+                    for sample=1,3 do
+                        local p=r.Position:Lerp(destination,sample/4)
+                        local floor=workspace:Raycast(p+Vector3.new(0,1,0),Vector3.new(0,-7,0),ray)
+                        if not floor or floor.Normal.Y<0.85 then safe=false end
+                    end
+                    if safe and active and epoch==token and flags.PSXFarm then
+                        h:MoveTo(destination)
+                        target.roamDestination=destination
+                        target.roamMoveUntil=now+2
+                        if math.random()<0.45 then
+                            h.Jump=true
+                            h:ChangeState(Enum.HumanoidStateType.Jumping)
+                        end
+                        target.roaming=true
+                        runtime.farmRoams=(runtime.farmRoams or 0)+1
+                        return
+                    end
+                end
+            end
+        end
+    end
     local function farmStep(area, token)
         local L=api()
         local c,_,root=character()
@@ -321,7 +593,11 @@ return function(context)
         local coins=workspace.__THINGS.Coins
         if target then
             local model=coins:FindFirstChild(target.id)
-            if target.area==area and model and (model:GetAttribute("Health") or 0)>0 and target.started then return end
+            if target.area==area and model and (model:GetAttribute("Health") or 0)>0 and target.started then
+                usePotions("farm")
+                roamWhileFarming(model,token)
+                return
+            end
             releaseTarget()
         end
         local best,bestKey
@@ -352,6 +628,7 @@ return function(context)
         if #ids==0 then report("Farm","Equip a pet first.");return end
         local states=nativePetStates()
         local id=best:GetAttribute("ID")
+        usePotions("farm")
         local accepted=invoke("Join Coin",id,ids)
         if not active or epoch~=token or not flags.PSXFarm then
             local left={}
@@ -490,6 +767,7 @@ return function(context)
         local before={};for _,pet in ipairs(data.Pets) do before[pet.uid]=true end
         pendingHatch={before=before,key=key,egg=id,expected=batch,at=os.clock()}
         session.pendingHatch=pendingHatch
+        usePotions("hatch")
         local ok,message=invoke("Buy Egg",id,batch==3,false)
         if ok~=true then pendingHatch=nil;session.pendingHatch=nil;report("Hatch",message or "Egg purchase was not accepted.") end
         return true
@@ -537,29 +815,77 @@ return function(context)
     local selectedUpgrades=table.clone(upgradeIDs)
     local nextUpgrade=0
     local upgradePending
-    local function upgradeStep()
-        if not flags.PSXAutoUpgrades or os.clock()<nextUpgrade then return end
+    local upgradeTrip=false
+    local upgradeTripUntil=0
+    local function approachUpgradeMachine(token)
+        local L=api()
+        if not L.WorldCmds.HasArea("Forest")then
+            report("Upgrades","Unlock Forest before using the upgrade machine.");return false
+        end
+        if not upgradeTrip then
+            releaseTarget()
+            -- Luôn dùng teleport native trước khi lấy model máy; không mua teleport.
+            local area=L.WorldCmds.HasTeleport("Forest")and "Forest"or "Shop"
+            if not nativeTeleport(area)then return false end
+            if not active or epoch~=token or not flags.PSXAutoUpgrades then return false end
+            upgradeTrip=true
+            upgradeTripUntil=os.clock()+150
+        end
+        if not L.WorldCmds.HasLoaded()or L.WorldCmds.Get()~="Spawn"then return false end
+        local map=workspace:FindFirstChild("__MAP")
+        local interactive=map and map:FindFirstChild("Interactive")
+        local station=interactive and interactive:FindFirstChild("Upgrade Station")
+        local pad=station and station:FindFirstChild("Pad")
+        if not pad or not pad:IsA("BasePart")then report("Upgrades","Waiting for upgrade machine to load.");return false end
+        local c,_,root=character()
+        if not c then return false end
+        if (root.Position-pad.Position).Magnitude<=12 then upgradeTripUntil=os.clock()+150;return true end
+        local point=pad.CFrame:PointToWorldSpace(Vector3.new(0,0,9))
+        local ray=RaycastParams.new();ray.FilterType=Enum.RaycastFilterType.Exclude
+        ray.FilterDescendantsInstances={c,station}
+        local ground=workspace:Raycast(point+Vector3.new(0,15,0),Vector3.new(0,-45,0),ray)
+        if not ground or ground.Normal.Y<0.7 then report("Upgrades","No safe ground beside the upgrade machine.");return false end
+        if not moveTo(ground.Position,token)then return false end
+        return active and epoch==token and flags.PSXAutoUpgrades and (root.Position-pad.Position).Magnitude<=12
+    end
+    local function upgradeStep(token)
+        if not flags.PSXAutoUpgrades then upgradeTrip=false;return false end
+        if upgradeTrip and os.clock()>=upgradeTripUntil then
+            upgradeTrip=false;nextUpgrade=os.clock()+10
+            report("Upgrades","Machine approach timed out; returning to farm.")
+            return false
+        end
+        if os.clock()<nextUpgrade then return upgradeTrip end
         nextUpgrade=os.clock()+3
         local L=api()
         local data=save()
         if upgradePending then
             if (data.Upgrades[upgradePending.id]or 0)>upgradePending.level then upgradePending=nil
-            elseif os.clock()<upgradePending.untilAt then return else upgradePending=nil end
+            elseif os.clock()<upgradePending.untilAt then return upgradeTrip else upgradePending=nil end
         end
         for _,id in ipairs(selectedUpgrades)do
             local dir=L.Directory.Upgrades[id]
             local level=data.Upgrades[id]or 0
             local price=dir and dir.prices[level+1]
             if price and (data[dir.currency]or 0)>=price then
+                if not approachUpgradeMachine(token)then return upgradeTrip end
+                -- Teleport/đi bộ có yield: kiểm lại cấp/giá/tiền trước khi gửi.
+                if not active or epoch~=token or not flags.PSXAutoUpgrades then return false end
+                data=save();level=data.Upgrades[id]or 0;price=dir.prices[level+1]
+                if not price or (data[dir.currency]or 0)<price then return true end
                 upgradePending={id=id,level=level,untilAt=os.clock()+10}
                 local accepted,message=invoke("Buy Upgrade",id)
                 if accepted~=true then
                     upgradePending=nil;nextUpgrade=os.clock()+10
+                    upgradeTrip=false
                     report("Upgrades",tostring(message or "Upgrade purchase was not accepted."))
                 else report("Upgrades",nil)end
-                return
+                return upgradeTrip
             end
         end
+        upgradeTrip=false
+        report("Upgrades",nil)
+        return false
     end
     features.PSXUpgradeList={duy=function(values)
         assert(type(values)=="table","PSXUpgradeList must be a list")
@@ -568,13 +894,13 @@ return function(context)
             assert(table.find(upgradeIDs,id),"Unknown upgrade ID: "..tostring(id))
             if not table.find(chosen,id)then chosen[#chosen+1]=id end
         end
-        selectedUpgrades=chosen;nextUpgrade=0
+        selectedUpgrades=chosen;nextUpgrade=0;upgradeTrip=false;epoch+=1
     end}
     local function step()
         local L=api()
         if not save() or not L.WorldCmds.CanDoAction() then return end
         if pendingHatch and verifyHatch() then return end
-        upgradeStep()
+        if upgradeStep(epoch)then return end
         if pendingDelete then return end
         local area=highestArea()
         runtime.area=area
@@ -615,13 +941,15 @@ return function(context)
                     local ok,problem=pcall(step)
                     report("Worker",not ok and tostring(problem) or nil)
                 end
-                task.wait(0.5)
+                task.wait(target and target.roaming and 0.15 or 0.5)
             end
         end)
     end
     function features.Stop()
         active=false
         epoch+=1
+        local _,h,r=character()
+        if h and r then h:MoveTo(r.Position)end
         for id in pairs(flags) do flags[id]=false end
         task.spawn(releaseTarget)
     end
