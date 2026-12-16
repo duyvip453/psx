@@ -80,6 +80,129 @@ end
     local nextLootbagDiscovery=0
     local nextDiscovery=0
     local connections={}
+    -- [SET-AFK] Cùng cơ chế Event/Rank; namespace riêng, dọn khi Stop/reload.
+    -- ANTI-AFK: luôn bật, không có control/launcher flag để tắt.
+    local antiAfkStop
+    local function startAntiAfk()
+     local env=getgenv()
+     if type(env.DuyDuyPSXAntiAfk)=="function" then env.DuyDuyPSXAntiAfk() end
+     local input=game:GetService("UserInputService")
+     local player=game:GetService("Players").LocalPlayer
+     local active=true
+     local connections={}
+     local pulse,release
+     local methods={}
+     local status={attempts=0,confirmed=0,lastInputAt=os.clock(),lastEngineIdle=0}
+     env.DuyDuyPSXAntiAfkStatus=status
+     local function add(name,prepare)
+      methods[#methods+1]={name=name,prepare=prepare}
+     end
+     -- Ưu tiên input bên trong client, kể cả mobile/cửa sổ nền.
+     local ok,virtual=pcall(function()return input:CreateVirtualInput()end)
+     if ok and virtual then
+      add("VirtualInput",function()
+       if input:GetFocusedTextBox() then return end
+       return function(down)virtual:SendKey(down,Enum.KeyCode.Space,false)end
+      end)
+     end
+     local managerOk,manager=pcall(function()return game:GetService("VirtualInputManager")end)
+     if managerOk and manager then
+      add("VirtualInputManager",function()
+       if input:GetFocusedTextBox() then return end
+       return function(down)manager:SendKeyEvent(down,Enum.KeyCode.Space,false,game)end
+      end)
+     end
+     local userOk,user=pcall(function()return game:GetService("VirtualUser")end)
+     if userOk and user then
+      add("VirtualUser",function()
+       local camera=workspace.CurrentCamera
+       if not camera then return end
+       user:CaptureController()
+       return function(down)
+        if down then user:Button2Down(Vector2.new(0,0),camera.CFrame)
+        else user:Button2Up(Vector2.new(0,0),camera.CFrame) end
+       end
+      end)
+     end
+     if type(keypress)=="function" and type(keyrelease)=="function" then
+      add("Native",function()
+       if input:GetFocusedTextBox() or (type(isrbxactive)=="function" and not isrbxactive()) then return end
+       return function(down)if down then keypress(0x20) else keyrelease(0x20) end end
+      end)
+     end
+     local function observed(event)
+      -- Idle Tracking của PSX bỏ MouseMovement; chỉ xác nhận input nút/phím thật.
+      local kind=event.UserInputType
+      if kind==Enum.UserInputType.Keyboard or kind==Enum.UserInputType.Touch
+       or kind==Enum.UserInputType.MouseButton1 or kind==Enum.UserInputType.MouseButton2
+       or kind==Enum.UserInputType.MouseButton3 then
+       status.lastInputAt=os.clock()
+       status.confirmed+=1
+      end
+     end
+     connections[#connections+1]=input.InputBegan:Connect(observed)
+     local nextInput=os.clock()+30
+     local function cleanup()
+      active=false
+      for _,connection in ipairs(connections)do connection:Disconnect()end
+      table.clear(connections)
+      if pulse then pcall(task.cancel,pulse);pulse=nil end
+      if release then pcall(release,false);release=nil end
+      status.stopped=true
+      if env.DuyDuyPSXAntiAfk==cleanup then env.DuyDuyPSXAntiAfk=nil end
+     end
+     antiAfkStop=cleanup;env.DuyDuyPSXAntiAfk=cleanup
+     connections[#connections+1]=player.Idled:Connect(function(seconds)
+      status.lastEngineIdle=seconds
+      nextInput=0 -- Cần thử lại dù API lần trước không ném lỗi.
+     end)
+     local preferred=1
+     local warned=false
+     connections[#connections+1]=game:GetService("RunService").Heartbeat:Connect(function()
+      if not active or pulse or os.clock()<nextInput then return end
+      nextInput=os.clock()+30
+      pulse=task.defer(function()
+       if release then
+        local released=pcall(release,false)
+        if not released then nextInput=os.clock()+10;pulse=nil;return end
+        release=nil
+       end
+       local confirmed=false
+       for offset=0,#methods-1 do
+        if not active then break end
+        local index=(preferred+offset-1)%#methods+1
+        local method=methods[index]
+        local ready,send=pcall(method.prepare)
+        if ready and send then
+         local before=status.confirmed
+         status.attempts+=1;status.method=method.name
+         release=send
+         local down=pcall(send,true)
+         if down then task.wait(0.08)end
+         local up=pcall(send,false)
+         if up or not down then release=nil end
+         if down and up then
+          task.wait(0.25)
+          if status.confirmed>before then
+           preferred=index;confirmed=true;warned=false;break
+          end
+         end
+         if down and not up then break end -- Không chồng phương thức khi chưa nhả được phím.
+        end
+       end
+       status.inputConfirmed=confirmed
+       if not confirmed then
+        nextInput=os.clock()+10
+        if not warned then
+         warned=true
+         warn("[Duy Duy / Anti-AFK] Chưa xác nhận input được Roblox ghi nhận; executor có thể không hỗ trợ. Sẽ thử lại.")
+        end
+       end
+       pulse=nil
+      end)
+     end)
+    end
+
     -- [SET-HATCH] Chỉ bỏ trình diễn; dữ liệu pet vẫn do server/Save cập nhật.
     local hatchEnvironment,hatchOriginal,hatchReplacement,hatchSignalConnection
     local suspendedHatchConnections={}
@@ -258,6 +381,7 @@ end
     function features.Stop()
         if not active then return end
         active=false
+        if antiAfkStop then antiAfkStop();antiAfkStop=nil end
         if hatchEnvironment and hatchEnvironment.OpenEgg==hatchReplacement then hatchEnvironment.OpenEgg=hatchOriginal end
         if hatchSignalConnection then hatchSignalConnection:Disconnect()end
         for _,connection in ipairs(suspendedHatchConnections)do
@@ -269,6 +393,8 @@ end
         for _,connection in ipairs(connections) do connection:Disconnect() end
         table.clear(connections)
     end
+    startAntiAfk()
+    runtime.antiAfk=env.DuyDuyPSXAntiAfkStatus
     runtime.Stop=features.Stop
     for id in pairs(flags) do
         features[id]={duy=function(on)
