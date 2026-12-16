@@ -458,6 +458,8 @@ applyMode=function(mode)
     saveNow()
     -- Pause before changing the profile so no old task keeps running midway.
     for id in pairs(workerFlags) do registry:Set(id,false) end
+    registry:Set("PSXAutoFarmChest",false)
+    registry:Set("PSXAutoIndex",false)
     playMode=mode
     launchConfig.mode=mode
 
@@ -474,7 +476,8 @@ local function finish()
     for _,entry in ipairs(registry:List()) do
         known[entry.id] = entry.type
         local value = savedControls[entry.id]
-        if entry.type~="button" and value~=nil and (not workerFlags[entry.id] or savedMode==playMode) then
+        local modeWorker=workerFlags[entry.id]or entry.id=="PSXAutoFarmChest"or entry.id=="PSXAutoIndex"
+        if entry.type~="button" and value~=nil and (not modeWorker or savedMode==playMode) then
             if entry.type~="toggle" or type(value)=="boolean" then merged[entry.id]=value end
         end
     end
@@ -518,11 +521,16 @@ createDropdown("PSXBreakerPriority","Choose breaker by",{"Nearest","Highest HP",
 createToggle("PSXUseTeleport","Teleport (off = Walk)")
 createToggle("PSXAutoFarm","Auto Farm")
 createToggle("PSXAutoOpenZone","Auto Open Zone")
+currentTab:CreateSection({name="Farm Chest"})
+createDropdown("PSXChestSelection","Chest",{"Magma Chest","Enchanted Chest"})
+createToggle("PSXAutoFarmChest","Auto Farm Chest")
 
 createSection("HATCH")
 createDropdown("PSXEggSelection","Egg to hatch",{"Egg 1","Egg 2","Gold Egg 1","Gold Egg 2"})
 createInput("PSXHatchPetsPerZone","Pets to hatch per zone",1,10000)
 createToggle("PSXAutoHatch","Auto Hatch")
+currentTab:CreateSection({name="Pet Index"})
+createToggle("PSXAutoIndex","Auto Index (Normal / Gold / Rainbow)")
 
 createSection("DELETE PETS")
 createToggle("PSXDeletePetWhenFull","Delete 3 pets when full")
