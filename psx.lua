@@ -3,17 +3,25 @@ return function(context)
     context = context or {}
     local features = {}
     local active = true
-    local flags = {PSXFarm=false, PSXAutoOpenZone=false, PSXAutoHatch=false, PSXAutoDelete=false,PSXAutoUpgrades=false}
+    local flags = {PSXFarm=false, PSXAutoFarmChest=false, PSXAutoIndex=false, PSXAutoOpenZone=false, PSXAutoHatch=false, PSXAutoDelete=false,PSXAutoUpgrades=false}
+    local chestChoices={
+        ["Magma Chest"]={area="Volcano",coin="Volcano Magma Chest"},
+        ["Enchanted Chest"]={area="Ancient Island",coin="Ancient Island Enchanted Chest"},
+    }
+    local function farmActive()return flags.PSXFarm or flags.PSXAutoFarmChest end
     local upgradeIDs={"Pet Strength","Pet Walkspeed","Player Walkspeed","More Diamonds","Pet Storage","Orb Pickup Distance"}
-    local options = {PSXFarmTeleport=true, PSXFarmTarget="Nearest", PSXEggType="Egg 2", PSXEggQuota=15, PSXDeleteCount=3}
+    local options = {PSXFarmTeleport=true, PSXFarmTarget="Nearest", PSXEggType="Egg 2", PSXEggQuota=15, PSXDeleteCount=3,PSXChestSelection="Magma Chest"}
     features.Defaults = {
         PSXAutoUpgrades=false,PSXUpgradeList=table.clone(upgradeIDs),
         PSXFarm=false, PSXAutoOpenZone=false, PSXAutoHatch=false, PSXAutoDelete=false,
         PSXFarmTeleport=true, PSXFarmTarget="Nearest", PSXEggType="Egg 2",
         PSXEggQuota=15, PSXDeleteCount=3,
+        PSXAutoFarmChest=false,PSXChestSelection="Magma Chest",PSXAutoIndex=false,
     }
     local library
     local transport = {}
+    local transportResolvers={}
+    local restoreWorldRequest
     local target
     local petStates
     local pendingHatch
@@ -25,6 +33,8 @@ return function(context)
     local previous = environment.DuyDuyPSXRuntime
     if previous and previous.Stop then previous.Stop() end
     local session = previous and previous.jobId == game.JobId and previous.session or {hatches={}}
+    local indexState=session.index or {owned={},keep={},nextAttempt=0}
+    session.index=indexState
     pendingHatch=session.pendingHatch
     pendingDelete=session.pendingDelete
     local pendingArea=session.pendingArea
@@ -47,8 +57,10 @@ return function(context)
         local wrapper = event and network.Fire or network.Invoke
         assert(debug and debug.getupvalue, "Executor needs debug.getupvalue for PSX requests")
         -- Native resolver owns the JobId mapping; do not guess a RemoteFunction by name.
-        local resolver = debug.getupvalue(wrapper,2)
+        local kind=event and "event"or "function"
+        local resolver = transportResolvers[kind]or debug.getupvalue(wrapper,2)
         assert(type(resolver)=="function", "PSX network resolver unavailable")
+        transportResolvers[kind]=resolver
         local instance = resolver(name)
         assert(typeof(instance)=="Instance" and instance:IsA(event and "RemoteEvent" or "RemoteFunction"), "PSX remote unavailable: "..name)
         transport[cacheKey] = instance
@@ -61,6 +73,37 @@ return function(context)
     local function fire(name, ...)
         if context.fire then return context.fire(name, ...) end
         remote(name,true):FireServer(...)
+    end
+    local function withWorldRequest(callback)
+        if restoreWorldRequest then return false end
+        local network=api().Network
+        local request=remote("Request World",false)
+        local original=network.Invoke
+        local loader=api().WorldCmds.Load
+        local slot
+        for index,value in ipairs(debug.getupvalues(loader))do
+            if value==network then slot=index;break end
+        end
+        assert(slot and type(debug.setupvalue)=="function","Native world request binding is unavailable")
+        local function scopedInvoke(name,...)
+            if name=="Request World"then
+                local accepted,message=request:InvokeServer(...)
+                runtime.worldRequest={world=(...),accepted=accepted,reason=message}
+                return accepted,message
+            end
+            return original(name,...)
+        end
+        local scopedNetwork=setmetatable({Invoke=scopedInvoke},{__index=network})
+        local function restore()
+            if debug.getupvalue(loader,slot)==scopedNetwork then debug.setupvalue(loader,slot,network)end
+            if restoreWorldRequest==restore then restoreWorldRequest=nil end
+        end
+        restoreWorldRequest=restore
+        debug.setupvalue(loader,slot,scopedNetwork)
+        local ok,result,message=pcall(callback)
+        restore()
+        if not ok then error(result,0)end
+        return result,message
     end
     local function report(kind,message)
         if runtime.errors[kind] == message then return end
@@ -207,7 +250,7 @@ return function(context)
         if not dir or L.Variables.LoadingWorld or L.Variables.Teleporting then return false end
         local token=epoch
         if L.WorldCmds.Get()~=dir.world then
-            if not L.WorldCmds.Load(dir.world)then
+            if not withWorldRequest(function()return L.WorldCmds.Load(dir.world)end)then
                 report("Movement","Could not load world for coordinate travel to "..area)
                 return false
             end
@@ -252,7 +295,12 @@ return function(context)
             if not changeWorld(world,epoch)then return false end
         end
         nextNativeTeleport=os.clock()+2
-        local success,message = native.Teleport(area)
+        local success,message
+        if L.WorldCmds.Get()~=world then
+            success,message=withWorldRequest(function()return native.Teleport(area)end)
+        else
+            success,message=native.Teleport(area)
+        end
         if not success then report("Movement",message or "Native teleport did not confirm success.") end
         if success==true then travelArea=area;report("Movement",nil)
         else nextNativeTeleport=os.clock()+3 end
@@ -281,7 +329,7 @@ return function(context)
         if L.WorldCmds.Get()~=dir.world or not L.WorldCmds.HasLoaded()
             or (not options.PSXFarmTeleport and travelArea~=area) then
             local landing=area
-            if not options.PSXFarmTeleport and flags.PSXFarm then
+            if not options.PSXFarmTeleport and farmActive() then
                 landing=chooseTeleportLanding(area)
                 if not landing then return false end
             end
@@ -351,8 +399,9 @@ return function(context)
         for index=0,15 do
             local angle = index*math.pi/8
             local point = destination+Vector3.new(math.cos(angle)*radius,0,math.sin(angle)*radius)
-            local ground = workspace:Raycast(point+Vector3.new(0,12,0),Vector3.new(0,-28,0),params)
-            if ground and ground.Normal.Y>0.7 and math.abs(ground.Position.Y-destination.Y)<10 then
+            local ground = workspace:Raycast(point+Vector3.new(0,12,0),Vector3.new(0,-math.max(28,radius*3),0),params)
+            local maxHeightDifference=radius>20 and radius*2 or 10
+            if ground and ground.Normal.Y>0.7 and math.abs(ground.Position.Y-destination.Y)<maxHeightDifference then
                 local box = CFrame.new(ground.Position+Vector3.new(0,3,0))
                 local blocked = false
                 for _,part in ipairs(clearanceParts(box,Vector3.new(5,5,5),overlaps)) do
@@ -558,7 +607,8 @@ return function(context)
             return false
         end
         if not active or epoch~=token then return false end
-        native.Fire(best,game.Players.LocalPlayer)
+        fire("Cannon Fire",origin,world)
+        withWorldRequest(function()native.Fire(best,game.Players.LocalPlayer);return true end)
         local reached=active and epoch==token and L.WorldCmds.Get()==world and L.WorldCmds.HasLoaded()
         if not reached then
             deniedWorldTrips[world]=origin
@@ -780,7 +830,7 @@ return function(context)
         end
     end
     local function roamWhileFarming(model,token)
-        if options.PSXFarmTeleport or not flags.PSXFarm or not target or not target.started
+        if options.PSXFarmTeleport or not farmActive() or not target or not target.started
             or not active or epoch~=token or pendingHatch or pendingDelete then return end
         local c,h,r=character()
         local pos=model:FindFirstChild("POS")
@@ -855,7 +905,7 @@ return function(context)
                         local floor=workspace:Raycast(p+Vector3.new(0,1,0),Vector3.new(0,-7,0),ray)
                         if not floor or floor.Normal.Y<0.97 or math.abs(floor.Position.Y-ground.Position.Y)>0.75 then safe=false end
                     end
-                    if safe and active and epoch==token and flags.PSXFarm then
+                    if safe and active and epoch==token and farmActive() then
                         h:MoveTo(destination)
                         target.roamDestination=destination
                         target.orbitCommandAngle=angle
@@ -881,14 +931,16 @@ return function(context)
         target.roaming=false
         runtime.farmRoamPhase="rest"
     end
-    local function farmStep(area, token)
+    local function farmStep(area, token,chestName)
         local L=api()
+        if target and (target.area~=area or target.chest~=chestName)then releaseTarget()end
         local c,_,root=character()
         if not c or not ensureMap(area) or epoch~=token then return end
         local coins=workspace.__THINGS.Coins
         if target then
             local model=coins:FindFirstChild(target.id)
-            if target.area==area and model and (model:GetAttribute("Health") or 0)>0 and target.started then
+            if target.area==area and target.chest==chestName and model and (not chestName or model:GetAttribute("Name")==chestName)
+                and (model:GetAttribute("Health") or 0)>0 and target.started then
                 usePotions("farm")
                 roamWhileFarming(model,token)
                 return
@@ -900,6 +952,7 @@ return function(context)
             local hp=model:GetAttribute("Health")
             local pos=model:FindFirstChild("POS")
             if model:GetAttribute("Area")==area and type(hp)=="number" and hp>0 and pos
+                and (not chestName or model:GetAttribute("Name")==chestName)
                 and not model:GetAttribute("IsFalling") and model:GetAttribute("HasLanded") then
                 local key=(pos.Position-root.Position).Magnitude
                 if options.PSXFarmTarget=="Highest HP" then key=-hp end
@@ -908,6 +961,7 @@ return function(context)
             end
         end
         if not best then
+            if chestName then report("Chest","Waiting for chest respawn: "..chestName);return end
             if os.clock()>(runtime.nextMapRetry or 0) then
                 runtime.nextMapRetry=os.clock()+15
                 if L.Directory.Areas[area].world=="Fantasy"then
@@ -929,7 +983,7 @@ return function(context)
         local id=best:GetAttribute("ID")
         usePotions("farm")
         local accepted=invoke("Join Coin",id,ids)
-        if not active or epoch~=token or not flags.PSXFarm then
+        if not active or epoch~=token or not farmActive() then
             local left={}
             if type(accepted)=="table" then for uid,on in pairs(accepted) do if on==true then table.insert(left,uid) end end end
             if #left>0 then pcall(invoke,"Leave Coin",id,left) end
@@ -939,7 +993,8 @@ return function(context)
         local joined={}
         for uid,ok in pairs(accepted) do if ok==true then table.insert(joined,uid) end end
         if #joined==0 then report("Farm","The game refused this target.");return end
-        target={id=id,pets=joined,area=area,pos=best.POS}
+        target={id=id,pets=joined,area=area,pos=best.POS,chest=chestName}
+        if chestName then report("Chest",nil)end
         for _,uid in ipairs(joined) do
             local state=states[uid]
             if state then
@@ -999,17 +1054,37 @@ return function(context)
     end
     local function verifyHatch()
         if not pendingHatch then return false end
+        local request=pendingHatch
+        local data=save()
         local count=0
-        for _,pet in ipairs(save().Pets) do if not pendingHatch.before[pet.uid] then count+=1 end end
-        if count>=(pendingHatch.expected or 1) then
-            session.hatches[pendingHatch.key]=(session.hatches[pendingHatch.key] or 0)+count
+        for _,pet in ipairs(data.Pets) do
+            if not request.before[pet.uid] then
+                count+=1
+                if request.index then
+                    indexState.owned[pet.uid]=true
+                    local variant=pet.dm and 4 or pet.r and 3 or pet.g and 2 or 1
+                    local key=tostring(pet.id).."-"..variant
+                    if request.missing[key] and not indexState.keep[key] then indexState.keep[key]=pet.uid end
+                end
+            end
+        end
+        local opened=request.index and ((data.EggsOpened or {})[request.egg] or 0)-(request.opened or 0) or 0
+        -- EggsOpened may replicate before Pets. Keep the UID snapshot alive
+        -- until the actual inventory arrives, otherwise late pets lose ownership.
+        if count>=(request.expected or 1) then
+            if request.index then
+                indexState.nextAttempt=os.clock()+0.5
+            else
+                session.hatches[request.key]=(session.hatches[request.key] or 0)+count
+            end
             pendingHatch=nil
             session.pendingHatch=nil
-            if flags.PSXAutoHatch then invoke("Equip Best Pets") end
+            if not request.index and flags.PSXAutoHatch then invoke("Equip Best Pets") end
             report("Hatch",nil)
             return false
         end
-        report("Hatch","Waiting for inventory confirmation; no additional egg request will be sent.")
+        report("Hatch",opened>0 and "Egg opened; waiting for pet inventory confirmation. Check native Auto Delete if this persists."
+            or "Waiting for inventory confirmation; no additional egg request will be sent.")
         return true
     end
     local function hatchBatch(remaining,free)
@@ -1098,6 +1173,9 @@ return function(context)
             pendingDelete=nil
             session.pendingDelete=nil
         end
+        -- Index owns its hatch results and reserves Gold ingredients; the old
+        -- full-inventory worker must not delete these while a trip is yielding.
+        if flags.PSXAutoIndex or indexState.pendingConvert then return false end
         local capacity=tonumber(data.MaxSlots)
         if not flags.PSXAutoDelete or not capacity or capacity<1 or #data.Pets<capacity then return false end
         if os.clock()<nextDeleteAttempt or deletionTransactionBusy()then return false end
@@ -1125,6 +1203,348 @@ return function(context)
             pendingDelete=nil;session.pendingDelete=nil;report("Delete",message or "Deletion was not accepted.")
         end
         return true
+    end
+
+    -- ==================== PSX AUTO INDEX ====================
+    -- One scheduler owns travel, hatch, conversion and result cleanup. Collection
+    -- keys are the same id-1/id-2/id-3 used by the native Collection GUI.
+    local indexStep
+    do
+        local catalog
+        local hiddenRarity={Legendary=true,Mythical=true,Secret=true,Event=true,Exclusive=true}
+        local function collection(data)
+            local result={}
+            for _,key in ipairs(data.Collection or {})do result[key]=true end
+            return result
+        end
+        local function buildCatalog()
+            if catalog then return catalog end
+            local L=api()
+            local collectable={}
+            for _,row in ipairs(L.Shared.GetAllCollectablePets())do
+                if not row.isDarkMatter then
+                    local variant=row.isGolden and 2 or row.isRainbow and 3 or 1
+                    collectable[tostring(row.petId).."-"..variant]=true
+                end
+            end
+            catalog={}
+            for id,dir in pairs(L.Directory.Eggs)do
+                local area=L.Directory.Areas[dir.area]
+                local gold=L.Directory.Eggs["Golden "..id]
+                if not dir.isGolden and dir.hatchable and not dir.disabled and area
+                    and type(dir.drops)=="table" and type(dir.cost)=="number" and dir.cost>0
+                    and dir.currency~="Robux" and gold and gold.isGolden and gold.hatchable and not gold.disabled then
+                    local total=0
+                    for _,drop in ipairs(dir.drops)do total+=tonumber(drop[2])or 0 end
+                    local pets={}
+                    for _,drop in ipairs(dir.drops)do
+                        local petId=tostring(drop[1])
+                        local pet=L.Directory.Pets[petId]
+                        -- Native Eggs.Show hides third-field drops, these rarities,
+                        -- and rates <=0.0099%. Bonus Huge rows have weight zero.
+                        if pet and not pet.huge and not pet.titanic and not pet.isGift and not pet.isPremium
+                            and not hiddenRarity[pet.rarity] and not drop[3] and total>0
+                            and (tonumber(drop[2])or 0)/total*100>0.0099
+                            and collectable[petId.."-1"] and collectable[petId.."-2"] and collectable[petId.."-3"] then
+                            pets[#pets+1]=petId
+                        end
+                    end
+                    if #pets>0 then
+                        table.sort(pets)
+                        catalog[#catalog+1]={id=id,gold="Golden "..id,area=dir.area,pets=pets,
+                            order=(L.Directory.Worlds[area.world]or {}).worldOrder or 0,cost=dir.cost}
+                    end
+                end
+            end
+            table.sort(catalog,function(a,b)
+                if a.order~=b.order then return a.order<b.order end
+                if a.cost~=b.cost then return a.cost<b.cost end
+                return a.id<b.id
+            end)
+            return catalog
+        end
+        local function available(group)
+            local L=api()
+            local dir=L.Directory.Eggs[group.id]
+            return L.WorldCmds.HasArea(group.area) and L.WorldCmds.HasAccess(L.Directory.Areas[group.area].world)
+                and L.RebornLock.EggBuyable(group.id) and L.RebornLock.EggBuyable(group.gold)
+                and type(save()[dir.currency])=="number"
+        end
+        local function plan(data)
+            local seen=collection(data)
+            local function inspect(group)
+                local missing,counts={}, {0,0,0}
+                for _,id in ipairs(group.pets)do
+                    for variant=1,3 do
+                        local key=id.."-"..variant
+                        if not seen[key]then missing[key]=true;counts[variant]+=1 end
+                    end
+                end
+                if counts[1]+counts[2]+counts[3]==0 then return end
+                local variant=counts[1]>0 and 1 or counts[2]>0 and 2 or 3
+                return {group=group,variant=variant,egg=variant==1 and group.id or group.gold,
+                    missing=missing,counts=counts,seen=seen}
+            end
+            -- Finish this whole egg family before considering the next one.
+            for _,group in ipairs(buildCatalog())do
+                if group.id==indexState.group and available(group)then
+                    local current=inspect(group)
+                    if current then return current end
+                end
+            end
+            for _,group in ipairs(buildCatalog())do
+                if available(group)then
+                    local current=inspect(group)
+                    if current then return current end
+                end
+            end
+        end
+        local function usable(pet,data)
+            return not pet.l and not pet.sh and not pet.dm
+                and not equipped(data)[pet.uid] and not (data.HardcorePetsEquipped or {})[pet.uid]
+                and (pet.hc==true)==(api().Shared.IsHardcore==true)
+        end
+        local function ingredients(data,current)
+            local rows={}
+            for _,id in ipairs(current.group.pets)do
+                if current.missing[id.."-3"]then rows[id]={}end
+            end
+            for _,pet in ipairs(data.Pets)do
+                local row=rows[tostring(pet.id)]
+                if row and indexState.owned[pet.uid] and pet.g and not pet.r and usable(pet,data)then
+                    row[#row+1]=pet.uid
+                end
+            end
+            for id,row in pairs(rows)do
+                local keep=indexState.keep[id.."-2"]
+                local position=keep and table.find(row,keep)
+                if position and position>1 then row[1],row[position]=row[position],row[1]end
+            end
+            return rows
+        end
+        local function clean(data,current)
+            if pendingHatch or pendingDelete or indexState.pendingConvert or deletionTransactionBusy()
+                or os.clock()<nextDeleteAttempt then return false end
+            local seen=collection(data)
+            local gold=ingredients(data,current)
+            local reserve={}
+            for _,rows in pairs(gold)do
+                for i=1,math.min(6,#rows)do reserve[rows[i]]=true end
+            end
+            local ids={}
+            local alive={}
+            for _,pet in ipairs(data.Pets)do alive[pet.uid]=true end
+            for key,uid in pairs(indexState.keep)do
+                if not alive[uid]then indexState.keep[key]=nil end
+            end
+            for uid in pairs(indexState.owned)do if not alive[uid]then indexState.owned[uid]=nil end end
+            for _,pet in ipairs(data.Pets)do
+                local variant=pet.dm and 4 or pet.r and 3 or pet.g and 2 or 1
+                local key=tostring(pet.id).."-"..variant
+                local dir=api().Directory.Pets[pet.id]
+                if indexState.owned[pet.uid] and usable(pet,data) and dir and not dir.huge and not dir.titanic
+                    and not dir.isGift and not dir.isPremium and not hiddenRarity[dir.rarity]
+                    and seen[key] and not reserve[pet.uid] and indexState.keep[key]~=pet.uid then
+                    ids[#ids+1]=pet.uid
+                    if #ids>=math.min(30,#data.Pets-1)then break end
+                end
+            end
+            if #ids==0 or #data.Pets<=1 then return false end
+            local request={ids={},index=true}
+            for _,uid in ipairs(ids)do request.ids[uid]=true end
+            pendingDelete=request;session.pendingDelete=request
+            nextDeleteAttempt=os.clock()+2
+            local ok,message=invoke("Delete Several Pets",ids)
+            if ok==false and pendingDelete==request then
+                pendingDelete=nil;session.pendingDelete=nil;report("Index",message or "Index cleanup refused.")
+            end
+            return true
+        end
+        local function confirmConversion()
+            local request=indexState.pendingConvert
+            if not request then return false end
+            local data=save()
+            local remaining=0
+            for _,pet in ipairs(data.Pets)do
+                if request.ids[pet.uid]then remaining+=1 end
+                if not request.before[pet.uid] and tostring(pet.id)==request.pet and pet.r and not pet.dm then
+                    indexState.owned[pet.uid]=true
+                    indexState.keep[request.pet.."-3"]=indexState.keep[request.pet.."-3"]or pet.uid
+                end
+            end
+            local recorded=collection(data)[request.pet.."-3"]
+            if remaining==0 and (recorded or request.rejected and os.clock()-request.at>1)then
+                indexState.pendingConvert=nil
+                indexState.nextAttempt=os.clock()+1
+                runtime.index.stage="Check Rainbow result"
+                return false
+            end
+            if remaining==5 and request.rejected and os.clock()-request.at>3 then
+                indexState.pendingConvert=nil;indexState.nextAttempt=os.clock()+10
+                report("Index",request.message or "Rainbow conversion refused; ingredients retained.")
+                return false
+            end
+            runtime.index.stage="Waiting for Rainbow inventory confirmation"
+            if os.clock()-request.at>30 then report("Index","Rainbow result is not confirmed; no repeat conversion sent.")end
+            return true
+        end
+        local function moveToEgg(current,token)
+            local L=api()
+            local area=L.Directory.Areas[current.group.area].world=="Fantasy"and "Fantasy Shop"or current.group.area
+            releaseTarget()
+            if not ensureMap(area)or not active or epoch~=token or not flags.PSXAutoIndex then return false end
+            local model
+            for _,egg in ipairs(L.WorldCmds.GetAllEggs())do if egg:GetAttribute("ID")==current.egg then model=egg;break end end
+            local center=model and model:FindFirstChild("Center")
+            if not center or model:GetAttribute("Unlocked")==false then report("Index","Waiting for egg: "..current.egg);return false end
+            local _,_,root=character()
+            if not root then return false end
+            if (root.Position-center.Position).Magnitude<=12 then return true end
+            local ray=RaycastParams.new();ray.FilterType=Enum.RaycastFilterType.Exclude
+            ray.FilterDescendantsInstances={game.Players.LocalPlayer.Character,model,workspace.__THINGS.Pets}
+            local point=center.Position+Vector3.new(7,0,0)
+            local ground=workspace:Raycast(point+Vector3.new(0,8,0),Vector3.new(0,-25,0),ray)
+            local forceWalk=area=="Fantasy Shop"and not L.WorldCmds.HasTeleport(area)
+            return ground and moveTo(ground.Position,token,forceWalk) and active and epoch==token
+                and flags.PSXAutoIndex and (root.Position-center.Position).Magnitude<=15
+        end
+        local function convert(current,petId,ids,token)
+            local L=api()
+            local rows=L.RebornBalance.MachineRows(L.Shared.RainbowMachineOdds,L.Shared.IsHardcore==true)
+            local cost=rows[5]and rows[5].cost
+            if not cost or (save().Diamonds or 0)<cost then
+                report("Index","Need "..tostring(cost or "unknown").." Diamonds for Rainbow.");return false
+            end
+            if not L.WorldCmds.HasArea("Mine")then report("Index","Unlock Mine for Rainbow Machine.");return false end
+            releaseTarget()
+            if not ensureMap("Mine")or not active or epoch~=token or not flags.PSXAutoIndex then return true end
+            local map=workspace:FindFirstChild("__MAP")
+            local interactive=map and map:FindFirstChild("Interactive")
+            local machine=interactive and interactive:FindFirstChild("Rainbow Machine")
+            local pad=machine and machine:FindFirstChild("Pad")
+            local _,_,root=character()
+            if not pad or not root then report("Index","Waiting for Rainbow Machine.");return true end
+            if (root.Position-pad.Position).Magnitude>12 then
+                local ray=RaycastParams.new();ray.FilterType=Enum.RaycastFilterType.Exclude
+                ray.FilterDescendantsInstances={game.Players.LocalPlayer.Character,machine}
+                local point=pad.CFrame:PointToWorldSpace(Vector3.new(0,0,9))
+                local ground=workspace:Raycast(point+Vector3.new(0,15,0),Vector3.new(0,-45,0),ray)
+                if not ground or not moveTo(ground.Position,token)then return true end
+            end
+            if not active or epoch~=token or not flags.PSXAutoIndex or (root.Position-pad.Position).Magnitude>15 then return true end
+            local data=save()
+            local now=plan(data)
+            local ready=now and ingredients(data,now)[petId]
+            if not now or not now.missing[petId.."-3"]or not ready or #ready<5 or deletionTransactionBusy()
+                or (data.Diamonds or 0)<cost then return true end
+            -- Rebuild the five UIDs after travel; never reuse a stale snapshot.
+            local selected,before,selectedSet={},{},{}
+            for i=1,5 do selected[i]=ready[i];selectedSet[ready[i]]=true end
+            for _,pet in ipairs(data.Pets)do before[pet.uid]=true end
+            indexState.pendingConvert={ids=selectedSet,before=before,pet=petId,at=os.clock()}
+            runtime.index.stage="Convert 5 Gold"
+            local request=indexState.pendingConvert
+            local ok,message=invoke("Use Rainbow Machine",selected)
+            request.rejected=ok==false;request.message=message
+            return true
+        end
+        function runtime.IndexPreview()
+            local current=plan(save())
+            if not current then return {complete=true}end
+            return {egg=current.group.id,hatch=current.egg,variant=current.variant,missing=current.counts,
+                gold=ingredients(save(),current)}
+        end
+        indexStep=function(token)
+            runtime.index=runtime.index or {}
+            if confirmConversion()then return true end
+            if not flags.PSXAutoIndex then return false end
+            if os.clock()<(indexState.nextAttempt or 0)then return runtime.index.complete~=true end
+            local data=save()
+            local current=plan(data)
+            if not current then
+                if clean(data,{group={pets={}},missing={}})then return true end
+                runtime.index={stage="Complete for unlocked egg groups",complete=true}
+                report("Index",nil)
+                indexState.nextAttempt=os.clock()+5
+                return false
+            end
+            if indexState.group~=current.group.id then indexState.machineBatch=nil end
+            indexState.group=current.group.id
+            runtime.index={egg=current.group.id,hatch=current.egg,variant=current.variant,missing=current.counts,
+                stage=current.variant==1 and "Normal"or current.variant==2 and "Gold"or "Collect Gold for Rainbow"}
+            if clean(data,current)then return true end
+            if pendingDelete or pendingHatch then return true end
+            local free=(data.MaxSlots or 0)-#data.Pets
+            if current.variant==3 then
+                local ready=ingredients(data,current)
+                local allReady=true
+                local first
+                for _,id in ipairs(current.group.pets)do
+                    local row=ready[id]
+                    if row then
+                        if #row<5 then allReady=false elseif not first then first=id end
+                    end
+                end
+                -- Fill the egg family before travelling to the machine. If the
+                -- bag fills, convert a ready set first to recover four slots.
+                if first and (allReady or free<1 or indexState.machineBatch)then
+                    indexState.machineBatch=true
+                    return convert(current,first,ready[first],token)
+                end
+                indexState.machineBatch=nil
+            end
+            if free<1 then report("Index","Inventory full: keep Index ingredients and unlock/equip protection.");return true end
+            local L=api()
+            local dir=L.Directory.Eggs[current.egg]
+            for _,petId in ipairs(current.group.pets)do
+                local rarity=L.Directory.Pets[petId].rarity
+                if data.AutoDelete and data.AutoDelete[rarity]then
+                    report("Index","Disable native Auto Delete for "..rarity.." before collecting Index pets.")
+                    return true
+                end
+            end
+            local gameScripts=game.Players.LocalPlayer.PlayerScripts:FindFirstChild("Scripts")
+            local native=gameScripts and gameScripts:FindFirstChild("Game")
+            native=native and native:FindFirstChild("Eggs")
+            local env=native and getsenv(native)
+            local price=env and type(env.GetEggCost)=="function"and env.GetEggCost(dir)or dir.cost
+            if type(price)~="number"or price<=0 then report("Index","Egg price unavailable.");return true end
+            if (data[dir.currency]or 0)<price then
+                runtime.index.stage="Farm currency: "..dir.currency
+                report("Index","Need "..tostring(price).." "..dir.currency.." for "..current.egg)
+                -- Farm the best unlocked area using this egg's actual currency.
+                local best,order
+                for name,area in pairs(L.Directory.Areas)do
+                    local world=L.Directory.Worlds[area.world]
+                    if world and world.mainCurrency==dir.currency and not area.isShop and area.mult~=0
+                        and L.WorldCmds.HasArea(name)and L.RebornLock.AreaOpen(name)then
+                        local rank=area.id or 0
+                        if not best or rank>order then best=name;order=rank end
+                    end
+                end
+                if flags.PSXFarm and best then farmStep(best,token)end
+                return true
+            end
+            if not moveToEgg(current,token)then return true end
+            data=save()
+            local fresh=plan(data)
+            if not fresh or fresh.group.id~=current.group.id or fresh.egg~=current.egg then return true end
+            current=fresh
+            if not active or epoch~=token or not flags.PSXAutoIndex or pendingDelete or pendingHatch
+                or deletionTransactionBusy()or (data[dir.currency]or 0)<price or #data.Pets>=(data.MaxSlots or 0)then return true end
+            -- One egg at a time near the target caps: do not intentionally
+            -- overshoot five ingredients or leave the completed family early.
+            local before={};for _,pet in ipairs(data.Pets)do before[pet.uid]=true end
+            pendingHatch={index=true,before=before,egg=current.egg,expected=1,at=os.clock(),
+                opened=(data.EggsOpened or {})[current.egg]or 0,missing=current.missing}
+            session.pendingHatch=pendingHatch
+            usePotions("hatch")
+            indexState.nextAttempt=os.clock()+1
+            local ok,message=invoke("Buy Egg",current.egg,false,false)
+            if ok==false then pendingHatch=nil;session.pendingHatch=nil;indexState.nextAttempt=os.clock()+5;report("Index",message or "Egg purchase refused.")
+            elseif ok==true then report("Index",nil)end
+            return true
+        end
     end
 
     -- ==================== PSX WORKER / CLEANUP ====================
@@ -1222,8 +1642,20 @@ return function(context)
         local L=api()
         if not save() or not L.WorldCmds.CanDoAction() then return end
         if pendingHatch and verifyHatch() then return end
-        if upgradeStep(epoch)then return end
         if pendingDelete then return end
+        if flags.PSXAutoIndex or indexState.pendingConvert then
+            if indexStep(epoch)then return end
+            -- Auto Hatch's per-zone quota is independent of Index; it must not
+            -- hatch completed families or change the Index trip's destination.
+        end
+        if upgradeStep(epoch)then return end
+        if flags.PSXAutoFarmChest then
+            local choice=chestChoices[options.PSXChestSelection]
+            runtime.area=choice.area
+            if not L.WorldCmds.HasArea(choice.area)then report("Chest","Unlock area first: "..choice.area);return end
+            farmStep(choice.area,epoch,choice.coin)
+            return
+        end
         local area=highestArea()
         runtime.area=area
         if not area then return end
@@ -1233,7 +1665,7 @@ return function(context)
             if flags.PSXFarm then farmStep(highestArea() or area,token) end
             return
         end
-        if flags.PSXAutoHatch and hatchStep(area,token) then return end
+        if flags.PSXAutoHatch and not flags.PSXAutoIndex and hatchStep(area,token) then return end
         if flags.PSXAutoOpenZone and openZoneStep(area,token) then
             if flags.PSXFarm then farmStep(area,token) end
             return
@@ -1261,7 +1693,7 @@ return function(context)
         if worker then return end
         worker=task.spawn(function()
             while active do
-                if flags.PSXFarm or flags.PSXAutoOpenZone or flags.PSXAutoHatch or flags.PSXAutoDelete or flags.PSXAutoUpgrades or pendingHatch or pendingDelete or pendingArea then
+                if farmActive() or flags.PSXAutoIndex or indexState.pendingConvert or flags.PSXAutoOpenZone or flags.PSXAutoHatch or flags.PSXAutoDelete or flags.PSXAutoUpgrades or pendingHatch or pendingDelete or pendingArea then
                     local ok,problem=pcall(step)
                     report("Worker",not ok and tostring(problem) or nil)
                 end
@@ -1272,6 +1704,7 @@ return function(context)
     function features.Stop()
         active=false
         epoch+=1
+        if restoreWorldRequest then restoreWorldRequest()end
         if clearanceProbe then clearanceProbe:Destroy();clearanceProbe=nil end
         local _,h,r=character()
         if h and r then h:MoveTo(r.Position)end
@@ -1280,7 +1713,7 @@ return function(context)
     end
     runtime.Stop=features.Stop
     function runtime.Status()
-        return {target=target and target.id,targetStarted=target and target.started==true,area=runtime.area,errors=runtime.errors,flags=flags,options=options,hatches=session.hatches,quota=options.PSXEggQuota,completed=runtime.area and (session.hatches[runtime.area] or 0) or 0,pendingHatch=pendingHatch~=nil,pendingDelete=pendingDelete~=nil,pendingArea=pendingArea and pendingArea.name}
+        return {target=target and target.id,targetStarted=target and target.started==true,area=runtime.area,errors=runtime.errors,flags=flags,options=options,hatches=session.hatches,quota=options.PSXEggQuota,completed=runtime.area and (session.hatches[runtime.area] or 0) or 0,pendingHatch=pendingHatch~=nil,pendingDelete=pendingDelete~=nil,pendingArea=pendingArea and pendingArea.name,index=runtime.index}
     end
     -- ==================== PSX READ-ONLY UI DATA ====================
     function features.StatsSnapshot()
@@ -1310,16 +1743,23 @@ return function(context)
         return {diamonds=data.Diamonds,coinName=currency,coins=data[currency],pets=pets,world=world}
     end
     -- ==================== PSX CONTROL LOGIC ====================
-    for _,id in ipairs({"PSXFarm","PSXAutoOpenZone","PSXAutoHatch","PSXAutoDelete","PSXAutoUpgrades"}) do
+    for _,id in ipairs({"PSXFarm","PSXAutoFarmChest","PSXAutoIndex","PSXAutoOpenZone","PSXAutoHatch","PSXAutoDelete","PSXAutoUpgrades"}) do
         features[id]={duy=function(on)
             flags[id]=on==true
             epoch+=1
-            if id=="PSXFarm" and not on then task.spawn(releaseTarget) end
+            if (id=="PSXFarm"or id=="PSXAutoFarmChest"or id=="PSXAutoIndex")then
+                if id=="PSXAutoIndex"or not on then task.spawn(releaseTarget)end
+            end
+            if id=="PSXAutoIndex"then
+                indexState.nextAttempt=0
+                if not on then runtime.index={stage="Paused"}end
+            end
             start()
         end}
     end
     for id in pairs(options) do
         features[id]={duy=function(value)
+            if id=="PSXChestSelection"then assert(chestChoices[value],"Unknown chest selection: "..tostring(value))end
             options[id]=id=="PSXDeleteCount" and 3 or value
             if id=="PSXFarmTeleport"then travelArea=nil end
             epoch+=1
