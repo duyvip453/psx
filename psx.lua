@@ -384,7 +384,7 @@ return function(context)
         local deadline=os.clock()+math.clamp((r.Position-point).Magnitude/math.max(h.WalkSpeed,1)*2+10,30,120)
         local function waypointReached(position)
             local delta=r.Position-position
-            return Vector2.new(delta.X,delta.Z).Magnitude<2.5 and math.abs(delta.Y)<7
+            return Vector2.new(delta.X,delta.Z).Magnitude<math.clamp(h.WalkSpeed*.12,2,3.5) and math.abs(delta.Y)<7
         end
         for attempt=1,4 do
             if not valid() then break end
@@ -403,6 +403,19 @@ return function(context)
                 if not valid() or blocked or os.clock()>=deadline then break end
                 local positions={waypoint.Position}
                 local following=waypoints[i+1]
+                local preceding=waypoints[i-1]
+                if preceding and following and preceding.Action~=Enum.PathWaypointAction.Jump
+                    and waypoint.Action~=Enum.PathWaypointAction.Jump and following.Action~=Enum.PathWaypointAction.Jump then
+                    local incoming=waypoint.Position-preceding.Position
+                    local outgoing=following.Position-waypoint.Position
+                    incoming=Vector3.new(incoming.X,0,incoming.Z)
+                    outgoing=Vector3.new(outgoing.X,0,outgoing.Z)
+                    if incoming.Magnitude>.1 and outgoing.Magnitude>.1 and incoming.Unit:Dot(outgoing.Unit)>.999
+                        and math.abs(following.Position.Y-preceding.Position.Y)<1
+                        and (following.Position-r.Position).Magnitude<28 then
+                        continue
+                    end
+                end
                 if following and os.clock()>=walkSwayAt and waypoint.Action~=Enum.PathWaypointAction.Jump
                     and following.Action~=Enum.PathWaypointAction.Jump then
                     walkSwayAt=os.clock()+math.random(5,10)
@@ -411,7 +424,7 @@ return function(context)
                     if direction.Magnitude>5 then
                         local sideways=Vector3.new(-direction.Z,0,direction.X).Unit
                         local side=math.random(0,1)==0 and -1 or 1
-                        local proposed=waypoint.Position+sideways*side*(2.5+math.random()*1.5)
+                        local proposed=waypoint.Position+sideways*side*(.75+math.random()*.75)
                         local ray=RaycastParams.new()
                         ray.FilterType=Enum.RaycastFilterType.Exclude
                         ray.FilterDescendantsInstances={c,workspace.__THINGS.Pets}
@@ -426,7 +439,7 @@ return function(context)
                             for _,part in ipairs(clearanceParts(CFrame.new(candidate+Vector3.new(0,3,0)),Vector3.new(5,5,5),overlap))do
                                 if part.CanCollide then safe=false;break end
                             end
-                            for _,segment in ipairs({{r.Position-Vector3.new(0,h.HipHeight+r.Size.Y/2,0),candidate},{candidate,waypoint.Position}})do
+                            for _,segment in ipairs({{r.Position-Vector3.new(0,h.HipHeight+r.Size.Y/2,0),candidate},{candidate,following.Position}})do
                                 for offset=-2,2,2 do
                                     local start=segment[1]+Vector3.new(0,3,0)+sideways*offset
                                     if workspace:Raycast(start,segment[2]-segment[1],ray)then safe=false end
@@ -438,7 +451,7 @@ return function(context)
                                 end
                             end
                             if safe then
-                                table.insert(positions,1,candidate)
+                                positions[1]=candidate
                                 runtime.walkDetours=(runtime.walkDetours or 0)+1
                             end
                         end
@@ -453,7 +466,7 @@ return function(context)
                     local progressAt=os.clock()
                     local waypointDeadline=os.clock()+math.max(3,(r.Position-position).Magnitude/math.max(h.WalkSpeed,1)*2+2)
                     repeat
-                        task.wait(0.1)
+                        game:GetService("RunService").Heartbeat:Wait()
                         if valid() and os.clock()>=walkJumpAt then
                             if h.FloorMaterial~=Enum.Material.Air and h.MoveDirection.Magnitude>0 then
                                 h.Jump=true
@@ -781,6 +794,7 @@ return function(context)
         end
         if not target.roamRunUntil then
             target.roamRunUntil=now+5+math.random()*5
+            target.orbitCommandAngle=nil
             if not target.orbitSign or math.random()<0.2 then
                 target.orbitSign=math.random(0,1)==0 and -1 or 1
             end
@@ -798,7 +812,8 @@ return function(context)
         if h.FloorMaterial==Enum.Material.Air then return end
         if target.roamDestination then
             local delta=r.Position-target.roamDestination
-            if Vector2.new(delta.X,delta.Z).Magnitude>3 and now<(target.roamMoveUntil or 0)then return end
+            local lookAhead=math.clamp(h.WalkSpeed*.2+1,3,5)
+            if Vector2.new(delta.X,delta.Z).Magnitude>lookAhead and now<(target.roamMoveUntil or 0)then return end
             target.roamDestination=nil
         end
         local center=pos.Position
@@ -815,9 +830,12 @@ return function(context)
         overlap.FilterType=Enum.RaycastFilterType.Exclude
         overlap.FilterDescendantsInstances=ray.FilterDescendantsInstances
         for attempt=1,8 do
-            local length=6+math.random()*4
-            local radius=math.max(target.orbitMinRadius,target.orbitRadius+(math.random()-0.5)*2)
-            local angle=currentAngle+target.orbitSign*math.min(0.45,length/math.max(radius,1))
+            local length=5+math.random()*2
+            local radius=math.max(target.orbitMinRadius,target.orbitRadius+(math.random()-0.5)*.6)
+            if attempt>4 then
+                radius=math.min(target.orbitMinRadius+8,radius+(attempt-4)*.75)
+            end
+            local angle=(target.orbitCommandAngle or currentAngle)+target.orbitSign*math.min(0.35,length/math.max(radius,1))
             local candidate=Vector3.new(center.X+math.cos(angle)*radius,r.Position.Y,center.Z+math.sin(angle)*radius)
             if (candidate-r.Position).Magnitude<=12 then
                 local ground=workspace:Raycast(candidate+Vector3.new(0,4,0),Vector3.new(0,-12,0),ray)
@@ -840,6 +858,8 @@ return function(context)
                     if safe and active and epoch==token and flags.PSXFarm then
                         h:MoveTo(destination)
                         target.roamDestination=destination
+                        target.orbitCommandAngle=angle
+                        target.orbitRadius=radius
                         target.roamMoveUntil=now+2
                         if math.random()<0.09 then
                             h.Jump=true
