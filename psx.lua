@@ -261,6 +261,10 @@ return function(context)
     local function ensureMap(area)
         local L = api()
         local dir = L.Directory.Areas[area]
+        if dir.world=="Fantasy"then
+            if L.WorldCmds.Get()~="Fantasy" and not changeWorld("Fantasy",epoch)then return false end
+            return routeFantasy(area,epoch)
+        end
         if options.PSXFarmTeleport then
             if L.Variables.LoadingWorld or L.Variables.Teleporting then return false end
             if travelArea==area and L.WorldCmds.Get()==dir.world and L.WorldCmds.HasLoaded()then return true end
@@ -273,12 +277,6 @@ return function(context)
         end
         if L.WorldCmds.Get()~=dir.world then
             if not changeWorld(dir.world,epoch)then return false end
-        end
-        if L.WorldCmds.Get()=="Fantasy" and dir.world=="Fantasy" and L.WorldCmds.HasLoaded()then
-            if not L.WorldCmds.HasTeleport(area)then
-                if flags.PSXFarm and not dir.isShop then chooseTeleportLanding(area)end
-                if not L.WorldCmds.HasTeleport(area)then return routeFantasy(area,epoch)end
-            end
         end
         if L.WorldCmds.Get()~=dir.world or not L.WorldCmds.HasLoaded()
             or (not options.PSXFarmTeleport and travelArea~=area) then
@@ -308,6 +306,23 @@ return function(context)
     end
 
     -- ==================== PSX MOVEMENT / CLEAR GROUND ====================
+    local clearanceProbe
+    local function clearanceParts(box,size,params)
+        if not clearanceProbe then
+            clearanceProbe=Instance.new("Part")
+            clearanceProbe.Name="DuyDuyPSXClearance"
+            clearanceProbe.Anchored=true
+            clearanceProbe.CanCollide=false
+            clearanceProbe.CanTouch=false
+            clearanceProbe.CanQuery=false
+            clearanceProbe.Transparency=1
+            clearanceProbe.CastShadow=false
+            clearanceProbe.Parent=workspace
+        end
+        clearanceProbe.Size=size
+        clearanceProbe.CFrame=box
+        return workspace:GetPartsInPart(clearanceProbe,params)
+    end
     local function targetRadius(model)
         local pos=model:FindFirstChild("POS")
         if not pos then return 4 end
@@ -340,7 +355,7 @@ return function(context)
             if ground and ground.Normal.Y>0.7 and math.abs(ground.Position.Y-destination.Y)<10 then
                 local box = CFrame.new(ground.Position+Vector3.new(0,3,0))
                 local blocked = false
-                for _,part in ipairs(workspace:GetPartBoundsInBox(box,Vector3.new(5,5,5),overlaps)) do
+                for _,part in ipairs(clearanceParts(box,Vector3.new(5,5,5),overlaps)) do
                     if part.CanCollide then blocked=true;break end
                 end
                 local sight = workspace:Raycast(ground.Position+Vector3.new(0,3,0),(destination+Vector3.new(0,3,0))-(ground.Position+Vector3.new(0,3,0)),params)
@@ -352,12 +367,12 @@ return function(context)
         end
         return best
     end
-    moveTo=function(point, token)
+    moveTo=function(point, token,forceWalk)
         local c,h,r = character()
         if not c or not active or epoch~=token then return false end
         if (r.Position-point).Magnitude<5 then return true end
         local desired = point+Vector3.new(0,h.HipHeight+r.Size.Y/2,0)
-        if options.PSXFarmTeleport then
+        if options.PSXFarmTeleport and not forceWalk then
             c:PivotTo(CFrame.new(desired))
             r.AssemblyLinearVelocity=Vector3.zero
             return true
@@ -408,7 +423,7 @@ return function(context)
                             local overlap=OverlapParams.new()
                             overlap.FilterType=Enum.RaycastFilterType.Exclude
                             overlap.FilterDescendantsInstances=ray.FilterDescendantsInstances
-                            for _,part in ipairs(workspace:GetPartBoundsInBox(CFrame.new(candidate+Vector3.new(0,3,0)),Vector3.new(5,5,5),overlap))do
+                            for _,part in ipairs(clearanceParts(CFrame.new(candidate+Vector3.new(0,3,0)),Vector3.new(5,5,5),overlap))do
                                 if part.CanCollide then safe=false;break end
                             end
                             for _,segment in ipairs({{r.Position-Vector3.new(0,h.HipHeight+r.Size.Y/2,0),candidate},{candidate,waypoint.Position}})do
@@ -464,7 +479,7 @@ return function(context)
         if not part then return false end
         local _,_,root=character()
         if not root then return false end
-        local interactionRange=object:IsA("BasePart")and 25 or 10
+        local interactionRange=object:IsA("BasePart")and 25 or 18
         if (root.Position-part.Position).Magnitude<=interactionRange then return true end
         local c=game.Players.LocalPlayer.Character
         local ray=RaycastParams.new()
@@ -475,14 +490,14 @@ return function(context)
         overlap.FilterType=Enum.RaycastFilterType.Exclude
         overlap.FilterDescendantsInstances={c,workspace.__THINGS.Pets}
         local choices={}
-        local approachRadius=object:IsA("BasePart")and 9 or 4.5
+        local approachRadius=9
         for i=0,15 do
             local angle=i*math.pi/8
             local p=part.Position+Vector3.new(math.cos(angle)*approachRadius,0,math.sin(angle)*approachRadius)
             local floor=workspace:Raycast(p+Vector3.new(0,18,0),Vector3.new(0,-50,0),ray)
             if floor and floor.Normal.Y>.85 then
                 local safe=true
-                for _,v in ipairs(workspace:GetPartBoundsInBox(CFrame.new(floor.Position+Vector3.new(0,3,0)),Vector3.new(5,5,5),overlap))do
+                for _,v in ipairs(clearanceParts(CFrame.new(floor.Position+Vector3.new(0,3,0)),Vector3.new(5,5,5),overlap))do
                     if v.CanCollide then safe=false;break end
                 end
                 if safe then choices[#choices+1]=floor.Position end
@@ -560,7 +575,27 @@ return function(context)
             end
         end
         if region=="Heavens Gate"then region="Heaven Island"end
-        if region==desired or not islands[region]and not islands[desired]then travelArea=area;return true end
+        local trace={area=area,mode=options.PSXFarmTeleport and "teleport"or "walk",stage="plan"}
+        runtime.fantasyRoute=trace
+        if islands[desired]and region==desired then travelArea=area;trace.stage="arrived";return true end
+        if not islands[desired] and travelArea==area and not islands[region]then trace.stage="arrived";return true end
+        local function paidTeleport(name)
+            if L.WorldCmds.HasTeleport(name)then return true end
+            local dir=L.Directory.Areas[name]
+            local data=save()
+            local price=dir and tonumber(dir.teleportPrice)
+            if not dir or not L.WorldCmds.HasArea(name)or not price or (data.Diamonds or 0)<price then return false end
+            if os.clock()<(teleportRetry[name]or 0)then return nil end
+            teleportRetry[name]=os.clock()+30
+            local accepted,message=invoke("Buy Teleport Area",name)
+            if accepted==false then report("TeleportPurchase",tostring(message or "Teleport purchase rejected"));return false end
+            local deadline=os.clock()+3
+            repeat
+                if L.WorldCmds.HasTeleport(name)then return true end
+                task.wait(.1)
+            until not active or epoch~=token or os.clock()>deadline
+            return nil
+        end
         local function takePortal(destination)
             local selected,best
             for _,portal in ipairs(portals:GetChildren())do
@@ -569,16 +604,44 @@ return function(context)
                     if not best or d<best then selected=portal;best=d end
                 end
             end
-            if not selected or not L.WorldCmds.HasArea(destination)or not approachObject(selected,token)then return false end
+            if not selected or not L.WorldCmds.HasArea(destination)then return false end
+            trace.stage="approach portal";trace.portal=destination
+            if not approachObject(selected,token)then return false end
             local native=getsenv(game.Players.LocalPlayer.PlayerScripts.Scripts.Game["Fantasy Portals"])
             if type(native.Teleport)~="function"then return false end
             native.Teleport(selected)
             local landing=points:FindFirstChild(destination)
-            return active and epoch==token and landing and (root.Position-landing.Position).Magnitude<25
+            local arrived=active and epoch==token and landing and (root.Position-landing.Position).Magnitude<25
+            if arrived then runtime.travelMethod="portal";runtime.travelDestination=destination end
+            return arrived
         end
-        if islands[region]and not takePortal("Fantasy Portals")then return false end
-        if islands[desired]and not takePortal(desired)then return false end
+        local owned=paidTeleport(area)
+        if owned==nil or not active or epoch~=token then return false end
+        if owned then
+            trace.stage="native teleport"
+            if not nativeTeleport(area,true)then return false end
+            runtime.travelMethod="game";runtime.travelDestination=area
+            trace.stage="arrived"
+            return true
+        end
+        -- Teleport mode reaches an island through its real portal, not its landing marker.
+        if options.PSXFarmTeleport and islands[desired]then
+            if not takePortal(desired)then return false end
+        else
+            local forest=paidTeleport("Enchanted Forest")
+            if forest==nil then return false end
+            if forest and (islands[region]or travelArea~="Enchanted Forest")then
+                trace.stage="forest teleport"
+                if not nativeTeleport("Enchanted Forest",true)then return false end
+            elseif islands[region]then
+                if not takePortal("Fantasy Portals")then return false end
+            end
+            if islands[desired]then
+                if not takePortal(desired)then return false end
+            end
+        end
         travelArea=area
+        trace.stage="arrived"
         return true
     end
 
@@ -663,7 +726,7 @@ return function(context)
         local overlap=OverlapParams.new()
         overlap.FilterType=Enum.RaycastFilterType.Exclude
         overlap.FilterDescendantsInstances={c,workspace.__THINGS.Pets}
-        for _,obstacle in ipairs(workspace:GetPartBoundsInBox(CFrame.new(ground.Position+Vector3.new(0,3,0)),Vector3.new(5,5,5),overlap)) do
+        for _,obstacle in ipairs(clearanceParts(CFrame.new(ground.Position+Vector3.new(0,3,0)),Vector3.new(5,5,5),overlap)) do
             if obstacle.CanCollide then report("Zone","Gate approach is obstructed.");return false end
         end
         releaseTarget()
@@ -763,7 +826,7 @@ return function(context)
                     local direction=destination-r.Position
                     local side=Vector3.new(-direction.Z,0,direction.X).Unit
                     local safe=true
-                    for _,part in ipairs(workspace:GetPartBoundsInBox(CFrame.new(ground.Position+Vector3.new(0,3,0)),Vector3.new(5,5,5),overlap))do
+                    for _,part in ipairs(clearanceParts(CFrame.new(ground.Position+Vector3.new(0,3,0)),Vector3.new(5,5,5),overlap))do
                         if part.CanCollide then safe=false;break end
                     end
                     for offset=-2,2,2 do
@@ -827,7 +890,11 @@ return function(context)
         if not best then
             if os.clock()>(runtime.nextMapRetry or 0) then
                 runtime.nextMapRetry=os.clock()+15
-                nativeTeleport(area)
+                if L.Directory.Areas[area].world=="Fantasy"then
+                    routeFantasy(area,token)
+                else
+                    nativeTeleport(area)
+                end
             end
             report("Farm","Waiting for visible breakables in "..area)
             return
@@ -969,7 +1036,8 @@ return function(context)
         ray.FilterType=Enum.RaycastFilterType.Exclude
         ray.FilterDescendantsInstances={game.Players.LocalPlayer.Character,model,workspace.__THINGS.Pets}
         local ground=workspace:Raycast(point+Vector3.new(0,8,0),Vector3.new(0,-25,0),ray)
-        if not ground or not moveTo(ground.Position,token) or epoch~=token then return true end
+        local walkToEgg=hatchArea=="Fantasy Shop" and not L.WorldCmds.HasTeleport("Fantasy Shop")
+        if not ground or not moveTo(ground.Position,token,walkToEgg) or epoch~=token then return true end
         -- Travel can yield: do not purchase if the full remaining budget was
         -- spent during the trip or a newer area was unlocked in the meantime.
         data=save()
@@ -1184,6 +1252,7 @@ return function(context)
     function features.Stop()
         active=false
         epoch+=1
+        if clearanceProbe then clearanceProbe:Destroy();clearanceProbe=nil end
         local _,h,r=character()
         if h and r then h:MoveTo(r.Position)end
         for id in pairs(flags) do flags[id]=false end
@@ -1191,7 +1260,7 @@ return function(context)
     end
     runtime.Stop=features.Stop
     function runtime.Status()
-        return {target=target and target.id,area=runtime.area,errors=runtime.errors,flags=flags,options=options,hatches=session.hatches,quota=options.PSXEggQuota,completed=runtime.area and (session.hatches[runtime.area] or 0) or 0,pendingHatch=pendingHatch~=nil,pendingDelete=pendingDelete~=nil,pendingArea=pendingArea and pendingArea.name}
+        return {target=target and target.id,targetStarted=target and target.started==true,area=runtime.area,errors=runtime.errors,flags=flags,options=options,hatches=session.hatches,quota=options.PSXEggQuota,completed=runtime.area and (session.hatches[runtime.area] or 0) or 0,pendingHatch=pendingHatch~=nil,pendingDelete=pendingDelete~=nil,pendingArea=pendingArea and pendingArea.name}
     end
     -- ==================== PSX READ-ONLY UI DATA ====================
     function features.StatsSnapshot()
