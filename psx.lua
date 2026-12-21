@@ -1176,6 +1176,67 @@ return function(context)
         end
         return picked.id,picked.dir
     end
+    -- [PSX-HATCH-TICKET] Native v24 purchase protocol and entitlement-aware batches.
+    local hatchClock=session.hatchClock or {nextAt=0}
+    session.hatchClock=hatchClock
+    runtime.hatch=runtime.hatch or {attempts=0,accepted=0,rejected=0}
+    local function hatchAreaFor(area)
+        local L=api()
+        local world=L.Directory.Areas[area].world
+        if world=="Fantasy"then return "Fantasy Shop"end
+        if world=="Spawn"and L.Directory.Areas.Shop and L.WorldCmds.HasArea("Shop")then return "Shop"end
+        return area
+    end
+    local function hatchCapabilities()
+        local L=api()
+        local function owns(name)
+            local pass=L.Directory.Gamepasses[name]
+            return pass~=nil and L.Gamepasses.Owns(pass.ID)==true
+        end
+        local caps={triple=owns("Triple Egg Open"),skip=owns("Skip Egg Open")}
+        runtime.hatch.triple,runtime.hatch.skip=caps.triple,caps.skip
+        return caps
+    end
+    local function hatchReady()
+        local L=api()
+        return os.clock()>=(hatchClock.nextAt or 0)and (L.Variables.OpeningEgg or 0)<=0
+            and not L.Variables.AutoHatchEnabled
+    end
+    local function hatchBatch(remaining,free,affordable)
+        local caps=hatchCapabilities()
+        if caps.triple and remaining>=3 and free>=3 and (affordable or math.huge)>=3 then return 3 end
+        return 1
+    end
+    local function submitHatch(egg,batch,kind,token)
+        if not active or token~=nil and epoch~=token or not hatchReady()
+            or kind=="Index"and not flags.PSXAutoIndex or kind=="Hatch"and not flags.PSXAutoHatch then
+            pendingHatch=nil;session.pendingHatch=nil
+            return false
+        end
+        local started=os.clock()
+        local caps=hatchCapabilities() -- Recheck immediately before the request.
+        if batch==3 and not caps.triple then
+            pendingHatch=nil;session.pendingHatch=nil
+            report(kind,"Triple Egg Open is no longer available; retrying single hatch.")
+            return false
+        end
+        runtime.hatch.attempts+=1
+        runtime.hatch.batch=batch;runtime.hatch.lastTicketAt=started
+        hatchClock.nextAt=started+.75 -- Same request cadence as native Auto Hatch.
+        local ok,message=invoke("Egg Ticket",egg,batch==3,false)
+        if ok==false then
+            pendingHatch=nil;session.pendingHatch=nil
+            runtime.hatch.rejected+=1
+            hatchClock.backoff=math.min(5,math.max(.75,(hatchClock.backoff or .5)*1.5))
+            hatchClock.nextAt=os.clock()+hatchClock.backoff
+            report(kind,message or "Egg ticket refused.")
+        elseif ok==true then
+            runtime.hatch.accepted+=1;hatchClock.backoff=nil
+            report(kind,nil)
+        end
+        -- nil/thrown responses keep the pending inventory snapshot: never duplicate.
+        return ok,message
+    end
     local function verifyHatch()
         if not pendingHatch then return false end
         local request=pendingHatch
@@ -1196,8 +1257,9 @@ return function(context)
         -- EggsOpened may replicate before Pets. Keep the UID snapshot alive
         -- until the actual inventory arrives, otherwise late pets lose ownership.
         if count>=(request.expected or 1) then
+            if (api().Variables.OpeningEgg or 0)>0 then return true end
             if request.index then
-                indexState.nextAttempt=os.clock()+0.5
+                indexState.nextAttempt=os.clock()
             else
                 session.hatches[request.key]=(session.hatches[request.key] or 0)+count
             end
@@ -1211,16 +1273,10 @@ return function(context)
             or "Waiting for inventory confirmation; no additional egg request will be sent.")
         return true
     end
-    local function hatchBatch(remaining,free)
-        local L=api()
-        local pass=L.Directory.Gamepasses["Triple Egg Open"]
-        local batch=pass and L.Gamepasses.Owns(pass.ID) and 3 or 1
-        if remaining<batch or free<batch then return 1 end
-        return batch
-    end
     local function hatchStep(area,token)
         local L=api()
         if verifyHatch() then return true end
+        if not hatchReady()then return true end
         local data=save()
         local key=area
         local completed=session.hatches[key] or 0
@@ -1243,20 +1299,15 @@ return function(context)
             report("Hatch",("%d/%d pets in %s. Farming until %s %s is available."):format(completed,options.PSXEggQuota,area,tostring(required),dir.currency))
             return false
         end
-        local hatchArea=L.Directory.Areas[area].world=="Fantasy"and "Fantasy Shop"or area
+        local hatchArea=hatchAreaFor(area)
         if not ensureMap(hatchArea) or epoch~=token then return true end
         local model
         for _,egg in ipairs(L.WorldCmds.GetAllEggs()) do if egg:GetAttribute("ID")==id then model=egg;break end end
         local center=model and model:FindFirstChild("Center")
         if not center then report("Hatch","Waiting for the egg model to load.");return false end
         releaseTarget()
-        local point=center.Position+Vector3.new(7,0,0)
-        local ray=RaycastParams.new()
-        ray.FilterType=Enum.RaycastFilterType.Exclude
-        ray.FilterDescendantsInstances={game.Players.LocalPlayer.Character,model,workspace.__THINGS.Pets}
-        local ground=workspace:Raycast(point+Vector3.new(0,8,0),Vector3.new(0,-25,0),ray)
         local walkToEgg=hatchArea=="Fantasy Shop" and not L.WorldCmds.HasTeleport("Fantasy Shop")
-        if not ground or not moveTo(ground.Position,token,walkToEgg) or epoch~=token then return true end
+        if not approachObject(model,token,12,walkToEgg)or epoch~=token then return true end
         -- Travel can yield: do not purchase if the full remaining budget was
         -- spent during the trip or a newer area was unlocked in the meantime.
         data=save()
@@ -1264,12 +1315,12 @@ return function(context)
         free=(data.MaxSlots or 0)-#data.Pets
         if free<1 then return false end
         batch=hatchBatch(remaining,free)
+        if not hatchReady()then return true end
         local before={};for _,pet in ipairs(data.Pets) do before[pet.uid]=true end
         pendingHatch={before=before,key=key,egg=id,expected=batch,at=os.clock()}
         session.pendingHatch=pendingHatch
         usePotions("hatch")
-        local ok,message=invoke("Buy Egg",id,batch==3,false)
-        if ok~=true then pendingHatch=nil;session.pendingHatch=nil;report("Hatch",message or "Egg purchase was not accepted.") end
+        submitHatch(id,batch,"Hatch",token)
         return true
     end
 
@@ -1513,12 +1564,7 @@ return function(context)
             return true
         end
         local function indexHatchArea(area)
-            local L=api()
-            local world=L.Directory.Areas[area].world
-            if world=="Fantasy"then return "Fantasy Shop"end
-            -- Spawn eggs are displayed in Shop, not their currency/farm zone.
-            if world=="Spawn"and L.Directory.Areas.Shop and L.WorldCmds.HasArea("Shop")then return "Shop"end
-            return area
+            return hatchAreaFor(area)
         end
         local function moveToEgg(current,token)
             local L=api()
@@ -1586,6 +1632,7 @@ return function(context)
             runtime.index=runtime.index or {}
             if confirmConversion()then return true end
             if not flags.PSXAutoIndex then return false end
+            if not hatchReady()then return true end
             if os.clock()<(indexState.nextAttempt or 0)then return runtime.index.complete~=true end
             local data=save()
             local current=plan(data)
@@ -1661,17 +1708,20 @@ return function(context)
             current=fresh
             if not active or epoch~=token or not flags.PSXAutoIndex or pendingDelete or pendingHatch
                 or deletionTransactionBusy()or (data[dir.currency]or 0)<price or #data.Pets>=(data.MaxSlots or 0)then return true end
-            -- One egg at a time near the target caps: do not intentionally
-            -- overshoot five ingredients or leave the completed family early.
+            local needed=math.huge
+            if current.variant==3 then
+                needed=0
+                for _,row in pairs(ingredients(data,current))do needed+=math.max(0,5-#row)end
+            end
+            local batch=hatchBatch(needed,(data.MaxSlots or 0)-#data.Pets,
+                math.floor((data[dir.currency]or 0)/price))
+            if not hatchReady()or(data[dir.currency]or 0)<price*batch then return true end
             local before={};for _,pet in ipairs(data.Pets)do before[pet.uid]=true end
-            pendingHatch={index=true,before=before,egg=current.egg,expected=1,at=os.clock(),
+            pendingHatch={index=true,before=before,egg=current.egg,expected=batch,at=os.clock(),
                 opened=(data.EggsOpened or {})[current.egg]or 0,missing=current.missing}
             session.pendingHatch=pendingHatch
             usePotions("hatch")
-            indexState.nextAttempt=os.clock()+1
-            local ok,message=invoke("Buy Egg",current.egg,false,false)
-            if ok==false then pendingHatch=nil;session.pendingHatch=nil;indexState.nextAttempt=os.clock()+5;report("Index",message or "Egg purchase refused.")
-            elseif ok==true then report("Index",nil)end
+            submitHatch(current.egg,batch,"Index",token)
             return true
         end
     end
@@ -1826,7 +1876,9 @@ return function(context)
                     local ok,problem=pcall(step)
                     report("Worker",not ok and tostring(problem) or nil)
                 end
-                task.wait(target and target.roaming and 0.15 or 0.5)
+                local fastPoll=pendingHatch or runtime.hatch.lastTicketAt
+                    and os.clock()-runtime.hatch.lastTicketAt<15 and(flags.PSXAutoIndex or flags.PSXAutoHatch)
+                task.wait(fastPoll and .05 or target and target.roaming and .15 or .5)
             end
         end)
     end

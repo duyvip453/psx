@@ -203,11 +203,36 @@ end
      end)
     end
 
-    -- [SET-HATCH] Chỉ bỏ trình diễn; dữ liệu pet vẫn do server/Save cập nhật.
-    local hatchEnvironment,hatchOriginal,hatchReplacement,hatchSignalConnection
-    local suspendedHatchConnections={}
+    -- [SET-HATCH] Use native Skip only when the account owns the pass.
+    -- Keep native OpeningEgg/Done bookkeeping and rarity-specific skip rules.
+    local hatchSignalConnection
+    local hatchSkipWorkers={}
+    local function nativeSkipHandler(native,source)
+        local candidates={}
+        for _,connection in ipairs(getconnections(library.UserInputService.InputEnded))do
+            if connection.Enabled and type(connection.Function)=="function"then
+                candidates[#candidates+1]=connection.Function
+            end
+        end
+        -- Real exposes some native connections as foreign (Function=nil).
+        -- The v24 Skip callback has constant 7.5, two arguments and its live
+        -- InputEnded connection as an upvalue. Match those, never an offset.
+        if type(filtergc)=="function"then
+            for _,fn in ipairs(filtergc("function",{Environment=native,Constants={7.5}},false))do
+                candidates[#candidates+1]=fn
+            end
+        end
+        for _,fn in ipairs(candidates)do
+            local params=debug.info(fn,"a")
+            if fn~=native.OpenEgg and params==2 and debug.info(fn,"s")==source then
+                for _,value in pairs(debug.getupvalues(fn))do
+                    if typeof(value)=="RBXScriptConnection"and value.Connected then return fn end
+                end
+            end
+        end
+    end
     local function installFastHatch()
-        if hatchReplacement or not library or (library.Variables.OpeningEgg or 0)>0 then return end
+        if hatchSignalConnection or not library then return end
         local scripts=player.PlayerScripts:FindFirstChild("Scripts")
         local gameScripts=scripts and scripts:FindFirstChild("Game")
         local script=gameScripts and gameScripts:FindFirstChild("Open Eggs")
@@ -215,21 +240,29 @@ end
         local native=getsenv(script)
         local original=native and native.OpenEgg
         if type(original)~="function"then return end
-        local replacement=function(eggId,_pets)
-            if not active then return original(eggId,_pets)end
-            library.Signal.Fire("Opening Egg",eggId)
-            -- Native OpenEgg v19 kết thúc bằng Done Opening Egg với giá trị nil.
-            library.Signal.Fire("Done Opening Egg",nil)
-        end
-        local signal=library.Signal.Fired("Open Egg")
-        for _,connection in ipairs(getconnections(signal))do
-            if connection.Enabled and connection.Function==original then
-                connection:Disable();suspendedHatchConnections[#suspendedHatchConnections+1]=connection
-            end
-        end
-        hatchSignalConnection=signal:Connect(replacement)
-        native.OpenEgg=replacement
-        hatchEnvironment,hatchOriginal,hatchReplacement=native,original,replacement
+        local source=debug.info(original,"s")
+        hatchSignalConnection=library.Signal.Fired("Opening Egg"):Connect(function()
+            local pass=library.Directory.Gamepasses["Skip Egg Open"]
+            if not active or not pass or not library.Gamepasses.Owns(pass.ID)then return end
+            local worker
+            worker=task.defer(function()
+                local untilAt=os.clock()+.6
+                repeat
+                    if not active then break end
+                    local fn=nativeSkipHandler(native,source)
+                    if fn then
+                        -- The native handler still checks pass + rarity rules.
+                        local ok=pcall(fn,{UserInputType=Enum.UserInputType.MouseButton1,KeyCode=Enum.KeyCode.Unknown},false)
+                        if ok then runtime.nativeSkipAttempts=(runtime.nativeSkipAttempts or 0)+1 end
+                        hatchSkipWorkers[coroutine.running()]=nil
+                        return
+                    end
+                    task.wait(.03)
+                until os.clock()>=untilAt
+                hatchSkipWorkers[coroutine.running()]=nil
+            end)
+            hatchSkipWorkers[worker]=true
+        end)
     end
     local renderName="DuyDuyPSXPetSpeed"
 
@@ -382,12 +415,9 @@ end
         if not active then return end
         active=false
         if antiAfkStop then antiAfkStop();antiAfkStop=nil end
-        if hatchEnvironment and hatchEnvironment.OpenEgg==hatchReplacement then hatchEnvironment.OpenEgg=hatchOriginal end
         if hatchSignalConnection then hatchSignalConnection:Disconnect()end
-        for _,connection in ipairs(suspendedHatchConnections)do
-            if connection.Connected~=false then pcall(function()connection:Enable()end)end
-        end
-        table.clear(suspendedHatchConnections)
+        for worker in pairs(hatchSkipWorkers)do pcall(task.cancel,worker)end
+        table.clear(hatchSkipWorkers)
         for id in pairs(flags) do flags[id]=false end
         runService:UnbindFromRenderStep(renderName)
         for _,connection in ipairs(connections) do connection:Disconnect() end
