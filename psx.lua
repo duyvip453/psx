@@ -418,6 +418,99 @@ return function(context)
         end
         return best
     end
+    -- [PSX-WALK-RECOVERY] Small jitter does not reset the stall timer.
+    local function walkStalled(watch,position,now)
+        local d=position-watch.anchor
+        if Vector2.new(d.X,d.Z).Magnitude>=2 then
+            watch.anchor=position;watch.at=now
+        end
+        return now-watch.at>=5
+    end
+    local function walkFoot(h,r)
+        return r.Position-Vector3.new(0,h.HipHeight+r.Size.Y/2,0)
+    end
+    local function walkWaypointReached(h,r,position,radius)
+        local delta=walkFoot(h,r)-position
+        return Vector2.new(delta.X,delta.Z).Magnitude<radius and math.abs(delta.Y)<2.5
+    end
+    local function safeWalkEscape(c,h,r,goal,attempt,valid)
+        local delta=goal-r.Position
+        local forward=Vector3.new(delta.X,0,delta.Z)
+        forward=forward.Magnitude>.1 and forward.Unit or Vector3.new(1,0,0)
+        local side=Vector3.new(-forward.Z,0,forward.X)*(attempt%2==0 and -1 or 1)
+        local ray=RaycastParams.new()
+        ray.FilterType=Enum.RaycastFilterType.Exclude
+        ray.FilterDescendantsInstances={c,workspace.__THINGS.Pets}
+        ray.RespectCanCollide=true
+        local overlap=OverlapParams.new()
+        overlap.FilterType=Enum.RaycastFilterType.Exclude
+        overlap.FilterDescendantsInstances=ray.FilterDescendantsInstances
+        local foot=walkFoot(h,r)
+        for _,direction in ipairs({side,-side,-forward})do
+            if not valid()then return false end
+            local candidate=foot+direction*(attempt%2==0 and 6 or 4)
+            local floor=workspace:Raycast(candidate+Vector3.new(0,5,0),Vector3.new(0,-10,0),ray)
+            local safe=floor and floor.Normal.Y>=.8 and math.abs(floor.Position.Y-foot.Y)<=1.5
+            if safe then
+                for _,part in ipairs(clearanceParts(CFrame.new(floor.Position+Vector3.new(0,3,0)),Vector3.new(3,5,3),overlap))do
+                    if part.CanCollide then safe=false;break end
+                end
+                for offset=-1,1 do
+                    local origin=r.Position+side*offset
+                    if workspace:Raycast(origin,candidate-foot,ray)then safe=false end
+                end
+                for sample=1,4 do
+                    local p=foot:Lerp(floor.Position,sample/4)
+                    local hit=workspace:Raycast(p+Vector3.new(0,4,0),Vector3.new(0,-8,0),ray)
+                    if not hit or hit.Normal.Y<.8 or math.abs(hit.Position.Y-foot.Y)>1.5 then safe=false end
+                end
+            end
+            if safe then
+                runtime.navigation.status="Local escape"
+                local origin=r.Position
+                h:MoveTo(floor.Position)
+                if h.FloorMaterial~=Enum.Material.Air and h:GetStateEnabled(Enum.HumanoidStateType.Jumping)then h.Jump=true end
+                local untilAt=os.clock()+1.5
+                repeat game:GetService("RunService").Heartbeat:Wait()
+                until not valid()or os.clock()>=untilAt or (r.Position-origin).Magnitude>=2
+                h:MoveTo(r.Position)
+                if not valid()then return false end
+                if Vector2.new(r.Position.X-origin.X,r.Position.Z-origin.Z).Magnitude>=1.5 then
+                    runtime.navigation.escapes=(runtime.navigation.escapes or 0)+1
+                    return true
+                end
+            end
+        end
+        return false
+    end
+    local walkTrouble,nextWalkRecovery=nil,0
+    local function recoverWalk(point,valid)
+        if not valid()or os.clock()<nextWalkRecovery then return false end
+        local L=api()
+        if L.Variables.LoadingWorld or L.Variables.Teleporting then return false end
+        local map=workspace:FindFirstChild("__MAP")
+        local markers=map and map:FindFirstChild("Teleports")
+        local best,distance
+        for area,dir in pairs(L.Directory.Areas)do
+            local marker=markers and markers:FindFirstChild(area)
+            if dir.world==L.WorldCmds.Get()and marker and marker:IsA("BasePart")and L.WorldCmds.HasTeleport(area)then
+                local d=(marker.Position-point).Magnitude
+                if not distance or d<distance then best,distance=area,d end
+            end
+        end
+        if not best or not valid()then return false end
+        nextWalkRecovery=os.clock()+30
+        local previousArea=travelArea
+        runtime.navigation.status="Native teleport recovery"
+        runtime.navigation.recoveryArea=best
+        local success=nativeTeleport(best,true)
+        if success then
+            travelArea=previousArea
+            walkTrouble=nil
+            runtime.navigation.recoveries=(runtime.navigation.recoveries or 0)+1
+        end
+        return success
+    end
     moveTo=function(point, token,forceWalk)
         local c,h,r = character()
         if not c or not active or epoch~=token then return false end
@@ -432,18 +525,23 @@ return function(context)
             return active and epoch==token and c.Parent and h.Health>0
                 and game.Players.LocalPlayer.Character==c
         end
+        runtime.navigation=runtime.navigation or {}
+        runtime.navigation.goal=point;runtime.navigation.status="Walking"
+        local watch={anchor=r.Position,at=os.clock()}
         local deadline=os.clock()+math.clamp((r.Position-point).Magnitude/math.max(h.WalkSpeed,1)*2+10,30,120)
-        local function waypointReached(position)
-            local delta=r.Position-position
-            return Vector2.new(delta.X,delta.Z).Magnitude<math.clamp(h.WalkSpeed*.12,2,3.5) and math.abs(delta.Y)<7
-        end
         for attempt=1,4 do
             if not valid() then break end
-            local path=game:GetService("PathfindingService"):CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=true,WaypointSpacing=4})
-            local ok=pcall(function()path:ComputeAsync(r.Position,point)end)
+            runtime.navigation.attempt=attempt
+            local path=game:GetService("PathfindingService"):CreatePath({AgentRadius=math.max(1.25,r.Size.X/2),AgentHeight=5,AgentCanJump=true,WaypointSpacing=4})
+            -- ComputeAsync takes a point on the walking surface. Using the
+            -- root center can select the upper navmesh while below a platform.
+            local ok=pcall(function()path:ComputeAsync(walkFoot(h,r),point)end)
             if not valid() then path:Destroy();break end
             if not ok or path.Status~=Enum.PathStatus.Success then
-                path:Destroy();report("Movement","No walkable path to the destination.");break
+                path:Destroy()
+                runtime.navigation.reason="NoPath"
+                if attempt<4 and valid()then safeWalkEscape(c,h,r,point,attempt,valid)end
+                continue
             end
             local blocked=false
             local index=1
@@ -455,6 +553,9 @@ return function(context)
                 local positions={waypoint.Position}
                 local following=waypoints[i+1]
                 local preceding=waypoints[i-1]
+                local reachRadius=(waypoint.Action==Enum.PathWaypointAction.Jump
+                    or following and following.Action==Enum.PathWaypointAction.Jump)
+                    and 1.2 or math.clamp(h.WalkSpeed*.12,2,3.5)
                 if preceding and following and preceding.Action~=Enum.PathWaypointAction.Jump
                     and waypoint.Action~=Enum.PathWaypointAction.Jump and following.Action~=Enum.PathWaypointAction.Jump then
                     local incoming=waypoint.Position-preceding.Position
@@ -467,7 +568,7 @@ return function(context)
                         continue
                     end
                 end
-                if following and os.clock()>=walkSwayAt and waypoint.Action~=Enum.PathWaypointAction.Jump
+                if attempt==1 and following and os.clock()>=walkSwayAt and waypoint.Action~=Enum.PathWaypointAction.Jump
                     and following.Action~=Enum.PathWaypointAction.Jump then
                     walkSwayAt=os.clock()+math.random(5,10)
                     local direction=following.Position-r.Position
@@ -510,40 +611,61 @@ return function(context)
                 end
                 for _,position in ipairs(positions)do
                 if not valid() or blocked or os.clock()>=deadline then break end
-                if not waypointReached(position) then
-                    if waypoint.Action==Enum.PathWaypointAction.Jump then h.Jump=true end
+                if not walkWaypointReached(h,r,position,reachRadius) then
                     h:MoveTo(position)
-                    local last=r.Position
+                    if waypoint.Action==Enum.PathWaypointAction.Jump and h:GetStateEnabled(Enum.HumanoidStateType.Jumping)then
+                        h.Jump=true;h:ChangeState(Enum.HumanoidStateType.Jumping)
+                    end
+                    local bestDistance=(r.Position-position).Magnitude
                     local progressAt=os.clock()
                     local waypointDeadline=os.clock()+math.max(3,(r.Position-position).Magnitude/math.max(h.WalkSpeed,1)*2+2)
                     repeat
                         game:GetService("RunService").Heartbeat:Wait()
-                        if valid() and os.clock()>=walkJumpAt then
+                        if attempt==1 and valid() and os.clock()>=walkJumpAt then
                             if h.FloorMaterial~=Enum.Material.Air and h.MoveDirection.Magnitude>0 then
                                 h.Jump=true
                                 walkJumpAt=os.clock()+math.random(20,40)
                             end
                         end
-                        if (r.Position-last).Magnitude>0.6 then last=r.Position;progressAt=os.clock()end
-                        if os.clock()-progressAt>1.5 or os.clock()>waypointDeadline then blocked=true end
-                    until not valid() or blocked or os.clock()>=deadline or waypointReached(position)
+                        local remaining=(r.Position-position).Magnitude
+                        if remaining<bestDistance-.5 then bestDistance=remaining;progressAt=os.clock()end
+                        if os.clock()-progressAt>2.5 or walkStalled(watch,r.Position,os.clock())or os.clock()>waypointDeadline then
+                            blocked=true;runtime.navigation.reason="No forward progress"
+                        end
+                    until not valid() or blocked or os.clock()>=deadline or walkWaypointReached(h,r,position,reachRadius)
                 end
                 end
             end
             connection:Disconnect();path:Destroy()
-            if valid() and (r.Position-desired).Magnitude<5 then report("Movement",nil);return true end
+            if valid() and (r.Position-desired).Magnitude<5 then
+                walkTrouble=nil;runtime.navigation.status="Arrived";runtime.navigation.reason=nil
+                report("Movement",nil);return true
+            end
             if os.clock()>=deadline then break end
+            if valid()and attempt<4 then
+                h:MoveTo(r.Position)
+                safeWalkEscape(c,h,r,point,attempt,valid)
+                watch={anchor=r.Position,at=os.clock()}
+            end
         end
         if c.Parent then h:MoveTo(r.Position)end
+        if valid()then
+            if not walkTrouble or (walkTrouble.goal-point).Magnitude>6 then
+                walkTrouble={goal=point,at=watch.at}
+            end
+            runtime.navigation.status="Blocked; replanning"
+            if os.clock()-walkTrouble.at>=5 then recoverWalk(point,valid)end
+            report("Movement","Walk blocked; retrying safe route.")
+        end
         return false
     end
 
-    local function approachObject(object,token)
-        local part=object:IsA("BasePart")and object or object.PrimaryPart
+    local function approachObject(object,token,interactionRange,forceWalk)
+        local part=object:IsA("BasePart")and object or object:FindFirstChild("Center")or object.PrimaryPart
         if not part then return false end
         local _,_,root=character()
         if not root then return false end
-        local interactionRange=object:IsA("BasePart")and 25 or 18
+        interactionRange=interactionRange or(object:IsA("BasePart")and 25 or 18)
         if (root.Position-part.Position).Magnitude<=interactionRange then return true end
         local c=game.Players.LocalPlayer.Character
         local ray=RaycastParams.new()
@@ -569,7 +691,7 @@ return function(context)
         end
         table.sort(choices,function(a,b)return (a-root.Position).Magnitude<(b-root.Position).Magnitude end)
         for i=1,math.min(2,#choices)do
-            if moveTo(choices[i],token) and active and epoch==token
+            if moveTo(choices[i],token,forceWalk) and active and epoch==token
                 and (root.Position-part.Position).Magnitude<=interactionRange then return true end
         end
         return false
@@ -1390,9 +1512,17 @@ return function(context)
             if os.clock()-request.at>30 then report("Index","Rainbow result is not confirmed; no repeat conversion sent.")end
             return true
         end
+        local function indexHatchArea(area)
+            local L=api()
+            local world=L.Directory.Areas[area].world
+            if world=="Fantasy"then return "Fantasy Shop"end
+            -- Spawn eggs are displayed in Shop, not their currency/farm zone.
+            if world=="Spawn"and L.Directory.Areas.Shop and L.WorldCmds.HasArea("Shop")then return "Shop"end
+            return area
+        end
         local function moveToEgg(current,token)
             local L=api()
-            local area=L.Directory.Areas[current.group.area].world=="Fantasy"and "Fantasy Shop"or current.group.area
+            local area=indexHatchArea(current.group.area)
             releaseTarget()
             if not ensureMap(area)or not active or epoch~=token or not flags.PSXAutoIndex then return false end
             local model
@@ -1402,12 +1532,8 @@ return function(context)
             local _,_,root=character()
             if not root then return false end
             if (root.Position-center.Position).Magnitude<=12 then return true end
-            local ray=RaycastParams.new();ray.FilterType=Enum.RaycastFilterType.Exclude
-            ray.FilterDescendantsInstances={game.Players.LocalPlayer.Character,model,workspace.__THINGS.Pets}
-            local point=center.Position+Vector3.new(7,0,0)
-            local ground=workspace:Raycast(point+Vector3.new(0,8,0),Vector3.new(0,-25,0),ray)
             local forceWalk=area=="Fantasy Shop"and not L.WorldCmds.HasTeleport(area)
-            return ground and moveTo(ground.Position,token,forceWalk) and active and epoch==token
+            return approachObject(model,token,12,forceWalk)and active and epoch==token
                 and flags.PSXAutoIndex and (root.Position-center.Position).Magnitude<=15
         end
         local function convert(current,petId,ids,token)
@@ -1454,7 +1580,7 @@ return function(context)
             local current=plan(save())
             if not current then return {complete=true}end
             return {egg=current.group.id,hatch=current.egg,variant=current.variant,missing=current.counts,
-                gold=ingredients(save(),current)}
+                gold=ingredients(save(),current),destination=indexHatchArea(current.group.area)}
         end
         indexStep=function(token)
             runtime.index=runtime.index or {}
@@ -1473,6 +1599,7 @@ return function(context)
             if indexState.group~=current.group.id then indexState.machineBatch=nil end
             indexState.group=current.group.id
             runtime.index={egg=current.group.id,hatch=current.egg,variant=current.variant,missing=current.counts,
+                destination=indexHatchArea(current.group.area),
                 stage=current.variant==1 and "Normal"or current.variant==2 and "Gold"or "Collect Gold for Rainbow"}
             if clean(data,current)then return true end
             if pendingDelete or pendingHatch then return true end
