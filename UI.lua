@@ -522,7 +522,7 @@ createToggle("PSXUseTeleport","Teleport (off = Walk)")
 createToggle("PSXAutoFarm","Auto Farm")
 createToggle("PSXAutoOpenZone","Auto Open Zone")
 currentTab:CreateSection({name="Farm Chest"})
-createDropdown("PSXChestSelection","Chest",{"Magma Chest","Enchanted Chest"})
+createDropdown("PSXChestSelection","Chest",{"Magma Chest","Enchanted Chest","Alien Chest"})
 createToggle("PSXAutoFarmChest","Auto Farm Chest")
 
 createSection("HATCH")

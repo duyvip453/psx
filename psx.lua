@@ -7,6 +7,7 @@ return function(context)
     local chestChoices={
         ["Magma Chest"]={area="Volcano",coin="Volcano Magma Chest"},
         ["Enchanted Chest"]={area="Ancient Island",coin="Ancient Island Enchanted Chest"},
+        ["Alien Chest"]={area="Alien Chest",coin="Giant Alien Chest"},
     }
     local function farmActive()return flags.PSXFarm or flags.PSXAutoFarmChest end
     local upgradeIDs={"Pet Strength","Pet Walkspeed","Player Walkspeed","More Diamonds","Pet Storage","Orb Pickup Distance"}
