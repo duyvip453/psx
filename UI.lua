@@ -272,6 +272,7 @@ if type(psxContext)~="table" then psxContext={} end
 if psxContext.startedAt==nil then psxContext.startedAt=scriptStartedAt end
 psxContext.launchConfig=launchConfig
 psxContext.rawBase=RAW_BASE
+if state and type(state.override)=="function"then psxContext.override=state.override end
 local settingsFactory=settingsChunk()
 assert(type(settingsFactory)=="function","setting.lua must return a feature factory")
 local settings=settingsFactory(psxContext)

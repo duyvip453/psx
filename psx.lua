@@ -1222,16 +1222,22 @@ return function(context)
         end
         runtime.hatch.attempts+=1
         runtime.hatch.batch=batch;runtime.hatch.lastTicketAt=started
-        hatchClock.nextAt=started+.75 -- Same request cadence as native Auto Hatch.
+        hatchClock.nextAt=started+math.max(.75,hatchClock.interval or .75)
         local ok,message=invoke("Egg Ticket",egg,batch==3,false)
         if ok==false then
             pendingHatch=nil;session.pendingHatch=nil
             runtime.hatch.rejected+=1
             hatchClock.backoff=math.min(5,math.max(.75,(hatchClock.backoff or .5)*1.5))
-            hatchClock.nextAt=os.clock()+hatchClock.backoff
+            local reason=tostring(message or ""):lower()
+            if reason:find("quick",1,true)or reason:find("fast",1,true)then
+                hatchClock.interval=math.min(5,math.max(.75,hatchClock.interval or .75)*1.35)
+            end
+            hatchClock.nextAt=os.clock()+math.max(hatchClock.backoff,hatchClock.interval or .75)
             report(kind,message or "Egg ticket refused.")
         elseif ok==true then
             runtime.hatch.accepted+=1;hatchClock.backoff=nil
+            -- Hiding presentation must not reset a server-learned interval.
+            hatchClock.nextAt=math.max(hatchClock.nextAt,started+(hatchClock.interval or .75))
             report(kind,nil)
         end
         -- nil/thrown responses keep the pending inventory snapshot: never duplicate.
