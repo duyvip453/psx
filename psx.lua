@@ -1392,6 +1392,7 @@ return function(context)
     local indexStep
     do
         local catalog
+        local minIndexChancePercent=0.15
         local hiddenRarity={Legendary=true,Mythical=true,Secret=true,Event=true,Exclusive=true}
         local function collection(data)
             local result={}
@@ -1421,11 +1422,11 @@ return function(context)
                     for _,drop in ipairs(dir.drops)do
                         local petId=tostring(drop[1])
                         local pet=L.Directory.Pets[petId]
-                        -- Native Eggs.Show hides third-field drops, these rarities,
-                        -- and rates <=0.0099%. Bonus Huge rows have weight zero.
+                        -- Keep native hidden-drop/rarity exclusions and only target
+                        -- pets whose egg chance is at least 0.15%, for all variants.
                         if pet and not pet.huge and not pet.titanic and not pet.isGift and not pet.isPremium
                             and not hiddenRarity[pet.rarity] and not drop[3] and total>0
-                            and (tonumber(drop[2])or 0)/total*100>0.0099
+                            and (tonumber(drop[2])or 0)/total*100>=minIndexChancePercent
                             and collectable[petId.."-1"] and collectable[petId.."-2"] and collectable[petId.."-3"] then
                             pets[#pets+1]=petId
                         end
