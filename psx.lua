@@ -294,7 +294,7 @@ return function(context)
         end
         local world=L.Directory.Areas[area].world
         if L.WorldCmds.Get()~=world and not useMenuOnly then
-            if not changeWorld(world,epoch)then return false end
+            if not changeWorld(world,epoch,area)then return false end
         end
         nextNativeTeleport=os.clock()+2
         local success,message
@@ -312,7 +312,7 @@ return function(context)
         local L = api()
         local dir = L.Directory.Areas[area]
         if dir.world=="Fantasy"then
-            if L.WorldCmds.Get()~="Fantasy" and not changeWorld("Fantasy",epoch)then return false end
+            if L.WorldCmds.Get()~="Fantasy" and not changeWorld("Fantasy",epoch,area)then return false end
             return routeFantasy(area,epoch)
         end
         if options.PSXFarmTeleport then
@@ -326,7 +326,7 @@ return function(context)
             return coordinateTeleport(area)
         end
         if L.WorldCmds.Get()~=dir.world then
-            if not changeWorld(dir.world,epoch)then return false end
+            if not changeWorld(dir.world,epoch,area)then return false end
         end
         if L.WorldCmds.Get()~=dir.world or not L.WorldCmds.HasLoaded()
             or (not options.PSXFarmTeleport and travelArea~=area) then
@@ -696,13 +696,51 @@ return function(context)
         end
         return false
     end
-    changeWorld=function(world,token)
+    -- [PSX-WORLD-MENU] The native menu can load another world directly.
+    local function worldMenuLanding(world,preferred)
+        local L=api()
+        local candidates={}
+        for area,dir in pairs(L.Directory.Areas)do
+            if dir.world==world and not dir.hidden and L.RebornLock.AreaOpen(area)
+                and L.WorldCmds.HasArea(area) and L.WorldCmds.HasTeleport(area)then
+                candidates[#candidates+1]={area=area,preferred=area==preferred,shop=dir.isShop==true,
+                    order=dir.gate and tonumber(dir.gate.cost)or 0}
+            end
+        end
+        table.sort(candidates,function(a,b)
+            if a.preferred~=b.preferred then return a.preferred end
+            if a.shop~=b.shop then return a.shop end
+            if a.order~=b.order then return a.order<b.order end
+            return a.area<b.area
+        end)
+        return candidates[1]and candidates[1].area
+    end
+    changeWorld=function(world,token,preferred)
         local L=api()
         local origin=L.WorldCmds.Get()
         if origin~=lastTravelWorld then deniedWorldTrips={};lastTravelWorld=origin end
-        if deniedWorldTrips[world]==origin then return false end
         if L.WorldCmds.Get()==world and L.WorldCmds.HasLoaded()then return true end
-        if L.Variables.LoadingWorld or not L.WorldCmds.HasAccess(world)then return false end
+        if not active or epoch~=token or L.Variables.LoadingWorld or not L.WorldCmds.HasAccess(world)then return false end
+        local landing=worldMenuLanding(world,preferred)
+        if landing then
+            local success=nativeTeleport(landing,true)
+            if not active or epoch~=token then return false end
+            if success and L.WorldCmds.Get()==world and L.WorldCmds.HasLoaded()then
+                runtime.travelMethod="game";runtime.travelDestination=landing
+                if runtime.navigation then
+                    runtime.navigation.status="Native world teleport"
+                    runtime.navigation.reason=nil
+                end
+                report("Movement",nil)
+                return true
+            end
+            return false
+        end
+        if world=="Fantasy"then
+            report("Movement","Unlock a native Fantasy teleport before travelling there.")
+            return false
+        end
+        if deniedWorldTrips[world]==origin then return false end
         local map=workspace:FindFirstChild("__MAP")
         local cannons=map and map:FindFirstChild("Cannons")
         local _,_,root=character()
