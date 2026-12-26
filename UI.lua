@@ -381,6 +381,7 @@ local function stop()
     if controller.window then controller.window:Unload()end
 end
 controller.Stop = stop
+controller.features=features
 env.DuyDuyPSXController = controller
 env.DuyDuyPSXUI = registry
 if state and state.onCleanup then state.onCleanup(stop) end
@@ -405,11 +406,13 @@ function rayWindow:Unload()
 end
 local currentTab,currentTabName
 controller.widgets={}
+controller.tabs={}
 local function resize() end
 local pg=player:WaitForChild("PlayerGui")
 local function createSection(caption)
     currentTabName=caption
     currentTab=rayWindow:CreateTab({name=caption})
+    controller.tabs[caption]=currentTab
     if caption=="FARM" then currentTab:Select() end
 end
 local function bind(id,kind,caption,values,multiple,minimum,maximum)
@@ -444,6 +447,13 @@ end
 local function createToggle(id,caption)bind(id,"toggle",caption)end
 local function createInput(id,caption,min,max)bind(id,"input",caption,nil,false,min,max)end
 local function createDropdown(id,caption,values,multiple)bind(id,"dropdown",caption,values,multiple)end
+local function createButton(id,caption)
+    local callback=function()return features[id].duy()end
+    local widget=currentTab:CreateButton({name=caption,callback=callback})
+    registry:Register(id,"button",widget,callback,{name=caption,tab=currentTabName})
+    registered[#registered+1]=id;controller.widgets[id]=widget
+end
+features.SetHopConfigReader(function()return registry:Snapshot()end)
 controller.window=rayWindow
 controller.uiLibrary="Rayfield Gen2"
 connections[#connections+1]=gui.Destroying:Connect(function()
@@ -460,6 +470,7 @@ applyMode=function(mode)
     -- Pause before changing the profile so no old task keeps running midway.
     for id in pairs(workerFlags) do registry:Set(id,false) end
     registry:Set("PSXAutoFarmChest",false)
+    registry:Set("PSXAutoGingerbreadChest",false)
     registry:Set("PSXAutoIndex",false)
     playMode=mode
     launchConfig.mode=mode
@@ -477,7 +488,7 @@ local function finish()
     for _,entry in ipairs(registry:List()) do
         known[entry.id] = entry.type
         local value = savedControls[entry.id]
-        local modeWorker=workerFlags[entry.id]or entry.id=="PSXAutoFarmChest"or entry.id=="PSXAutoIndex"
+        local modeWorker=workerFlags[entry.id]or entry.id=="PSXAutoFarmChest"or entry.id=="PSXAutoIndex"or entry.id=="PSXAutoGingerbreadChest"
         if entry.type~="button" and value~=nil and (not modeWorker or savedMode==playMode) then
             if entry.type~="toggle" or type(value)=="boolean" then merged[entry.id]=value end
         end
@@ -521,13 +532,16 @@ createSection("FARM")
 createDropdown("PSXBreakerPriority","Choose breaker by",{"Nearest","Highest HP","Lowest HP"})
 createToggle("PSXUseTeleport","Teleport (off = Walk)")
 createToggle("PSXAutoFarm","Auto Farm")
+createDropdown("PSXFarmZone","Farm zone",features.FarmZones())
 createToggle("PSXAutoOpenZone","Auto Open Zone")
 currentTab:CreateSection({name="Farm Chest"})
 createDropdown("PSXChestSelection","Chest",{"Magma Chest","Enchanted Chest","Alien Chest","Grand Heaven Chest"})
 createToggle("PSXAutoFarmChest","Auto Farm Chest")
+createToggle("PSXAutoGingerbreadChest","Auto Gingerbread Chest")
 
 createSection("HATCH")
-createDropdown("PSXEggSelection","Egg to hatch",{"Egg 1","Egg 2","Gold Egg 1","Gold Egg 2"})
+createDropdown("PSXHatchEgg","Choose egg (all worlds)",features.HatchEggs())
+createDropdown("PSXEggSelection","Per-zone egg slot",{"Egg 1","Egg 2","Gold Egg 1","Gold Egg 2"})
 createInput("PSXHatchPetsPerZone","Pets to hatch per zone",1,10000)
 createToggle("PSXAutoHatch","Auto Hatch")
 currentTab:CreateSection({name="Pet Index"})
@@ -543,6 +557,50 @@ createDropdown("PSXUpgradeList","Choose upgrades",{"Pet Strength","Pet Walkspeed
 createToggle("PSXAutoUpgrades","Auto Upgrades")
 createToggle("PSXFastPetMovement","Fast pet movement")
 createToggle("PSXAutoCollectOrbs","Auto Collect Orbs")
+currentTab:CreateSection({name="Servers"})
+createButton("PSXHopLow","Hop to lowest population")
+createButton("PSXHopHigh","Hop to highest population")
+
+createSection("STATS")
+local statsCells={}
+for _,row in ipairs(features.StatsRows())do
+    local data=row
+    local textLabel
+    local widget=currentTab:CreateCustom({name=data.name,value=data.value,forgetState=true,height=66,
+        render=function(frame)
+            local image=Instance.new("ImageLabel")
+            image.Size=UDim2.fromOffset(44,44);image.Position=UDim2.new(0,10,0.5,-22)
+            image.BackgroundTransparency=1;image.ScaleType=Enum.ScaleType.Fit
+            if data.icon:find("rbxassetid://",1,true)then image.Image=data.icon end
+            image.Parent=frame
+            if image.Image==""then
+                local glyph=Instance.new("TextLabel")
+                glyph.Size=image.Size;glyph.Position=image.Position;glyph.BackgroundTransparency=1
+                glyph.Text=data.id=="zones"and "Z"or data.id=="index"and "I"or "x3"
+                glyph.Font=Enum.Font.GothamBold;glyph.TextSize=24;glyph.TextColor3=Color3.fromRGB(154,211,255)
+                glyph.Parent=frame
+            end
+            local title=Instance.new("TextLabel")
+            title.Size=UDim2.new(1,-74,0,22);title.Position=UDim2.fromOffset(66,9)
+            title.BackgroundTransparency=1;title.TextXAlignment=Enum.TextXAlignment.Left
+            title.Font=Enum.Font.GothamBold;title.TextSize=14;title.Text=data.name
+            title.TextColor3=Color3.fromRGB(225,229,240);title.Parent=frame
+            textLabel=Instance.new("TextLabel")
+            textLabel.Size=UDim2.new(1,-74,0,22);textLabel.Position=UDim2.fromOffset(66,32)
+            textLabel.BackgroundTransparency=1;textLabel.TextXAlignment=Enum.TextXAlignment.Left
+            textLabel.Font=Enum.Font.Gotham;textLabel.TextSize=14;textLabel.Text=data.value
+            textLabel.TextColor3=Color3.fromRGB(154,211,255);textLabel.Parent=frame
+        end,
+        update=function(_,value)if textLabel then textLabel.Text=value end end})
+    statsCells[data.id]=widget
+end
+task.defer(function()
+    while not controller.stopped do
+        local ok,rows=pcall(features.StatsRows)
+        if ok then for _,row in ipairs(rows)do local widget=statsCells[row.id];if widget then widget:Set(row.value,true)end end end
+        task.wait(2)
+    end
+end)
 
 -- Hoàn tất: đọc config đã lưu, áp launcher, hiện giao diện và tự lưu.
 return finish()
