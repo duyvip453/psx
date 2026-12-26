@@ -1213,6 +1213,7 @@ return function(context)
             if ok then return result end
             report("Gingerbread",tostring(result));return nil
         end
+        local approachedForSend=false
         local accepted=joinPets()
         local function anyAccepted(result)
             if type(result)=="table"then for _,on in pairs(result)do if on==true then return true end end end
@@ -1220,6 +1221,7 @@ return function(context)
         end
         if sendFirst and not anyAccepted(accepted)and active and epoch==token then
             ginger.stage="Approaching to send pets"
+            approachedForSend=true
             if not point or not moveTo(point,token)or not active or epoch~=token or not farmActive()then return end
             ginger.stage="Retrying pet dispatch nearby"
             accepted=joinPets()
@@ -1239,7 +1241,7 @@ return function(context)
         if sendFirst then
             ginger.dispatched=(ginger.dispatched or 0)+1
             ginger.lastDispatch={id=id,area=area,at=os.clock(),distance=(root.Position-best.POS.Position).Magnitude,
-                beforeApproach=true,brokenBefore=save().RebornGingerbreadChests or 0}
+                beforeApproach=not approachedForSend,brokenBefore=save().RebornGingerbreadChests or 0}
         end
         if chestName then report("Chest",nil)end
         for _,uid in ipairs(joined) do
