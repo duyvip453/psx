@@ -39,6 +39,14 @@ local controlNames={
 local legacyNames={}
 for public,old in pairs(controlNames) do legacyNames[old]=public end
 local workerFlags={PSXAutoFarm=true,PSXAutoOpenZone=true,PSXAutoHatch=true,PSXDeletePetWhenFull=true}
+local function migrateHatchControls(values,hasSelected)
+    local egg=values.PSXHatchEgg
+    if type(egg)=="table"then egg=egg[1]end
+    if not hasSelected and values.PSXAutoHatch==true and egg and egg~="Per-zone egg"then
+        values.PSXAutoHatch=false;values.PSXAutoHatchSelected=true
+    end
+    return values
+end
 local function normalizeControls(values)
     local result={}
     for id,value in pairs(values or {}) do
@@ -417,6 +425,16 @@ local function createSection(caption)
 end
 local function bind(id,kind,caption,values,multiple,minimum,maximum)
     local c={value=features.Defaults[id],options=values,multiSelect=multiple==true}
+    local labels=kind=="dropdown"and features.DropdownLabels(id)or{}
+    local reverse,displayOptions={},{}
+    for _,value in ipairs(values or{})do
+        local label=labels[value]or value
+        reverse[label]=value;displayOptions[#displayOptions+1]=label
+    end
+    local function display(value)
+        if type(value)=="table"then local t={};for _,v in ipairs(value)do t[#t+1]=labels[v]or v end;return t end
+        return labels[value]or value
+    end
     local widget,busy
     function c:Set(value)
         if kind=="dropdown" then
@@ -428,20 +446,25 @@ local function bind(id,kind,caption,values,multiple,minimum,maximum)
         if widget then
             busy=true
             if kind=="input" then widget:Set(tostring(self.value),true)
-            elseif kind=="dropdown" then widget:Set(multiple and self.value or self.value[1],true)
+            elseif kind=="dropdown" then widget:Set(display(multiple and self.value or self.value[1]),true)
             else widget:Set(self.value,true) end
             busy=false
         end
     end
-    registry:Register(id,kind,c,function(value) features[id].duy(value,features) end,{name=caption,tab=currentTabName})
+    registry:Register(id,kind,c,function(value)
+        features[id].duy(value,features)
+        if value==true and id=="PSXAutoHatch"then registry:Set("PSXAutoHatchSelected",false)end
+        if value==true and id=="PSXAutoHatchSelected"then registry:Set("PSXAutoHatch",false)end
+    end,{name=caption,tab=currentTabName})
     registered[#registered+1]=id
     local function changed(value)
         if busy or restoring then return end
+        if kind=="dropdown"and not multiple then value=reverse[value]or value end
         registry:Set(id,value)
     end
     if kind=="toggle" then widget=currentTab:CreateToggle({name=caption,value=false,callback=changed,flag=id,forgetState=true})
     elseif kind=="input" then widget=currentTab:CreateInput({name=caption,value=tostring(c.value or minimum),numeric=true,min=minimum,max=maximum,callback=changed,flag=id,forgetState=true})
-    else widget=currentTab:CreateDropdown({name=caption,options=values,multiSelect=multiple==true,value=multiple and {} or values[1],callback=changed,flag=id,forgetState=true}) end
+    else widget=currentTab:CreateDropdown({name=caption,options=displayOptions,multiSelect=multiple==true,value=multiple and {} or displayOptions[1],callback=changed,flag=id,forgetState=true}) end
     controller.widgets[id]=widget
 end
 local function createToggle(id,caption)bind(id,"toggle",caption)end
@@ -472,12 +495,14 @@ applyMode=function(mode)
     registry:Set("PSXAutoFarmChest",false)
     registry:Set("PSXAutoGingerbreadChest",false)
     registry:Set("PSXAutoIndex",false)
+    registry:Set("PSXAutoHatchSelected",false)
     playMode=mode
     launchConfig.mode=mode
 
     local profile=normalizeControls(savedProfiles[mode] or {})
     for id in pairs(workerFlags)do if profile[id]==nil then profile[id]=mode=="kaitun"end end
     profile.PSXMode=mode=="normal" and "Normal" or "Kaitun"
+    migrateHatchControls(profile,profile.PSXAutoHatchSelected~=nil)
     registry:Apply(profile)
     scheduleSave()
 end
@@ -488,12 +513,14 @@ local function finish()
     for _,entry in ipairs(registry:List()) do
         known[entry.id] = entry.type
         local value = savedControls[entry.id]
-        local modeWorker=workerFlags[entry.id]or entry.id=="PSXAutoFarmChest"or entry.id=="PSXAutoIndex"or entry.id=="PSXAutoGingerbreadChest"
+        local modeWorker=workerFlags[entry.id]or entry.id=="PSXAutoFarmChest"or entry.id=="PSXAutoIndex"or entry.id=="PSXAutoGingerbreadChest"or entry.id=="PSXAutoHatchSelected"
         if entry.type~="button" and value~=nil and (not modeWorker or savedMode==playMode) then
             if entry.type~="toggle" or type(value)=="boolean" then merged[entry.id]=value end
         end
     end
     local ok, problem = pcall(function()
+        local selectedSpecified=savedControls.PSXAutoHatchSelected~=nil
+        local newOverride,autoOverride,eggOverride=false,false,false
         for _,key in ipairs({"controls","toggles","flags"}) do
             local values = launchConfig[key]
             if values~=nil then
@@ -501,9 +528,14 @@ local function finish()
                 for id,value in pairs(normalizeControls(values)) do
                     assert(known[id] and known[id]~="button","Unknown config flag: "..tostring(id))
                     merged[id] = value
+                    if id=="PSXAutoHatchSelected"then newOverride=true end
+                    if id=="PSXAutoHatch"then autoOverride=true end
+                    if id=="PSXHatchEgg"then eggOverride=true end
                 end
             end
         end
+        if newOverride then selectedSpecified=true elseif autoOverride and eggOverride then selectedSpecified=false end
+        migrateHatchControls(merged,selectedSpecified)
         merged.PSXMode=playMode=="normal" and "Normal" or "Kaitun"
         registry:Apply(merged)
         local actions={}
@@ -540,10 +572,13 @@ createToggle("PSXAutoFarmChest","Auto Farm Chest")
 createToggle("PSXAutoGingerbreadChest","Auto Gingerbread Chest")
 
 createSection("HATCH")
-createDropdown("PSXHatchEgg","Choose egg (all worlds)",features.HatchEggs())
+currentTab:CreateSection({name="Hatch Per Zone"})
 createDropdown("PSXEggSelection","Per-zone egg slot",{"Egg 1","Egg 2","Gold Egg 1","Gold Egg 2"})
 createInput("PSXHatchPetsPerZone","Pets to hatch per zone",1,10000)
-createToggle("PSXAutoHatch","Auto Hatch")
+createToggle("PSXAutoHatch","Auto Hatch Per Zone")
+currentTab:CreateSection({name="Hatch Selected Egg"})
+createDropdown("PSXHatchEgg","Choose egg",features.HatchEggs())
+createToggle("PSXAutoHatchSelected","Auto Hatch Selected Egg")
 currentTab:CreateSection({name="Pet Index"})
 createToggle("PSXAutoIndex","Auto Index (Normal / Gold / Rainbow)")
 

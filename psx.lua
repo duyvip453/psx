@@ -3,7 +3,7 @@ return function(context)
     context = context or {}
     local features = {}
     local active = true
-    local flags = {PSXFarm=false, PSXAutoFarmChest=false, PSXAutoGingerbreadChest=false, PSXAutoIndex=false, PSXAutoOpenZone=false, PSXAutoHatch=false, PSXAutoDelete=false,PSXAutoUpgrades=false}
+    local flags = {PSXFarm=false, PSXAutoFarmChest=false, PSXAutoGingerbreadChest=false, PSXAutoIndex=false, PSXAutoOpenZone=false, PSXAutoHatch=false,PSXAutoHatchSelected=false, PSXAutoDelete=false,PSXAutoUpgrades=false}
     local chestChoices={
         ["Magma Chest"]={area="Volcano",coin="Volcano Magma Chest"},
         ["Enchanted Chest"]={area="Ancient Island",coin="Ancient Island Enchanted Chest"},
@@ -15,6 +15,7 @@ return function(context)
     local hopConnections={}
     local function farmActive()return flags.PSXFarm or flags.PSXAutoFarmChest
         or flags.PSXAutoGingerbreadChest and ginger.current~=nil end
+    local function hatchActive()return flags.PSXAutoHatch or flags.PSXAutoHatchSelected end
     local upgradeIDs={"Pet Strength","Pet Walkspeed","Player Walkspeed","More Diamonds","Pet Storage","Orb Pickup Distance"}
     local options = {PSXFarmTeleport=true, PSXFarmTarget="Nearest", PSXEggType="Egg 2", PSXEggQuota=15, PSXDeleteCount=3,PSXChestSelection="Magma Chest",
         PSXFarmZone="Highest unlocked",PSXHatchEgg="Per-zone egg"}
@@ -24,7 +25,7 @@ return function(context)
         PSXFarmTeleport=true, PSXFarmTarget="Nearest", PSXEggType="Egg 2",
         PSXEggQuota=15, PSXDeleteCount=3,
         PSXAutoFarmChest=false,PSXChestSelection="Magma Chest",PSXAutoIndex=false,PSXAutoGingerbreadChest=false,
-        PSXFarmZone="Highest unlocked",PSXHatchEgg="Per-zone egg",
+        PSXFarmZone="Highest unlocked",PSXHatchEgg="Per-zone egg",PSXAutoHatchSelected=false,
     }
     local library
     local transport = {}
@@ -170,7 +171,17 @@ return function(context)
         for name,dir in pairs(L.Directory.Areas)do
             if dir.mult and dir.mult>0 and(not dir.isShop or dir.world=="Christmas Event")and L.RebornLock.AreaOpen(name)then names[#names+1]=name end
         end
-        table.sort(names,function(a,b)if a=="Highest unlocked"then return true elseif b=="Highest unlocked"then return false end;return a<b end)
+        local function rank(name)
+            local area=L.Directory.Areas[name];local world=L.Directory.Worlds[area.world]or{}
+            local order=tonumber(world.worldOrder)or 0
+            return order>0 and order or tonumber(world.id)or 10000,tonumber(area.id)or 10000
+        end
+        table.sort(names,function(a,b)
+            if a==b then return false end
+            if a=="Highest unlocked"then return true elseif b=="Highest unlocked"then return false end
+            local aw,aa=rank(a);local bw,ba=rank(b)
+            if aw~=bw then return aw<bw end;if aa~=ba then return aa<ba end;return a<b
+        end)
         return names
     end
     function features.HatchEggs()
@@ -178,8 +189,39 @@ return function(context)
         for id,dir in pairs(L.Directory.Eggs)do
             if dir.hatchable and not dir.disabled and dir.currency~="Robux"and eggArea(id,dir)and L.RebornLock.EggBuyable(id)then names[#names+1]=id end
         end
-        table.sort(names,function(a,b)if a=="Per-zone egg"then return true elseif b=="Per-zone egg"then return false end;return a<b end)
+        local function rank(id)
+            local dir=L.Directory.Eggs[id];local area=L.Directory.Areas[eggArea(id,dir)]
+            local world=L.Directory.Worlds[area.world]or{};local order=tonumber(world.worldOrder)or 0
+            local base=dir.isGolden and id:gsub("^Golden ","")or id
+            return order>0 and order or tonumber(world.id)or 10000,area.isShop and 10000 or tonumber(area.id)or 10000,
+                tonumber((L.Directory.Eggs[base]or dir).cost)or 0,base,dir.isGolden==true
+        end
+        table.sort(names,function(a,b)
+            if a==b then return false end
+            if a=="Per-zone egg"then return true elseif b=="Per-zone egg"then return false end
+            local aw,aa,ac,ab,ag=rank(a);local bw,ba,bc,bb,bg=rank(b)
+            if aw~=bw then return aw<bw end;if aa~=ba then return aa<ba end
+            if ac~=bc then return ac<bc end;if ab~=bb then return ab<bb end
+            if ag~=bg then return not ag end;return a<b
+        end)
         return names
+    end
+    function features.DropdownLabels(id)
+        local labels={};local L=api()
+        local function zoneLabel(area)
+            local dir=L.Directory.Areas[area];local world=L.Directory.Worlds[dir.world]or{}
+            return tostring(world.display or dir.world).." / "..area
+        end
+        if id=="PSXFarmZone"then
+            labels["Highest unlocked"]="Highest unlocked"
+            for _,area in ipairs(features.FarmZones())do if area~="Highest unlocked"then labels[area]=zoneLabel(area)end end
+        elseif id=="PSXHatchEgg"then
+            labels["Per-zone egg"]="Choose an egg"
+            for _,egg in ipairs(features.HatchEggs())do
+                if egg~="Per-zone egg"then labels[egg]=zoneLabel(eggArea(egg,L.Directory.Eggs[egg])).." / "..egg end
+            end
+        end
+        return labels
     end
 
     -- ==================== PSX AUTO OPEN ZONE ====================
@@ -1425,7 +1467,7 @@ return function(context)
     -- ==================== PSX EGGS / PER-ZONE QUOTA ====================
     local function eggChoice(area)
         local L=api()
-        if options.PSXHatchEgg~="Per-zone egg"then
+        if flags.PSXAutoHatchSelected then
             local dir=L.Directory.Eggs[options.PSXHatchEgg]
             if dir and L.RebornLock.EggBuyable(options.PSXHatchEgg)then return options.PSXHatchEgg,dir end
             return
@@ -1482,7 +1524,7 @@ return function(context)
     end
     local function submitHatch(egg,batch,kind,token)
         if not active or token~=nil and epoch~=token or not hatchReady()
-            or kind=="Index"and not flags.PSXAutoIndex or kind=="Hatch"and not flags.PSXAutoHatch then
+            or kind=="Index"and not flags.PSXAutoIndex or kind=="Hatch"and not hatchActive()then
             pendingHatch=nil;session.pendingHatch=nil
             return false
         end
@@ -1544,7 +1586,7 @@ return function(context)
             end
             pendingHatch=nil
             session.pendingHatch=nil
-            if not request.index and flags.PSXAutoHatch then invoke("Equip Best Pets") end
+            if not request.index and hatchActive()then invoke("Equip Best Pets") end
             report("Hatch",nil)
             return false
         end
@@ -1557,7 +1599,7 @@ return function(context)
         if verifyHatch() then return true end
         if not hatchReady()then return true end
         local data=save()
-        local manual=options.PSXHatchEgg~="Per-zone egg"
+        local manual=flags.PSXAutoHatchSelected==true
         local key=manual and "egg:"..options.PSXHatchEgg or area
         local completed=session.hatches[key] or 0
         if not manual and completed>=options.PSXEggQuota then
@@ -2147,7 +2189,7 @@ return function(context)
             if flags.PSXFarm then farmStep(selectedFarmArea()or area,token)end
             return
         end
-        if flags.PSXAutoHatch and not flags.PSXAutoIndex and hatchStep(area,token) then return end
+        if hatchActive()and not flags.PSXAutoIndex and hatchStep(area,token)then return end
         if flags.PSXAutoOpenZone and openZoneStep(area,token) then
             if flags.PSXFarm then farmStep(area,token) end
             return
@@ -2175,12 +2217,12 @@ return function(context)
         if worker then return end
         worker=task.spawn(function()
             while active do
-                if farmActive() or flags.PSXAutoGingerbreadChest or flags.PSXAutoIndex or indexState.pendingConvert or flags.PSXAutoOpenZone or flags.PSXAutoHatch or flags.PSXAutoDelete or flags.PSXAutoUpgrades or pendingHatch or pendingDelete or pendingArea then
+                if farmActive() or flags.PSXAutoGingerbreadChest or flags.PSXAutoIndex or indexState.pendingConvert or flags.PSXAutoOpenZone or hatchActive()or flags.PSXAutoDelete or flags.PSXAutoUpgrades or pendingHatch or pendingDelete or pendingArea then
                     local ok,problem=pcall(step)
                     report("Worker",not ok and tostring(problem) or nil)
                 end
                 local fastPoll=pendingHatch or runtime.hatch.lastTicketAt
-                    and os.clock()-runtime.hatch.lastTicketAt<15 and(flags.PSXAutoIndex or flags.PSXAutoHatch)
+                    and os.clock()-runtime.hatch.lastTicketAt<15 and(flags.PSXAutoIndex or hatchActive())
                 task.wait(fastPoll and .05 or target and target.roaming and .15 or .5)
             end
         end)
@@ -2319,9 +2361,11 @@ end]]):format(tostring(game.PlaceId),json,url))
         return rows
     end
     -- ==================== PSX CONTROL LOGIC ====================
-    for _,id in ipairs({"PSXFarm","PSXAutoFarmChest","PSXAutoGingerbreadChest","PSXAutoIndex","PSXAutoOpenZone","PSXAutoHatch","PSXAutoDelete","PSXAutoUpgrades"}) do
+    for _,id in ipairs({"PSXFarm","PSXAutoFarmChest","PSXAutoGingerbreadChest","PSXAutoIndex","PSXAutoOpenZone","PSXAutoHatch","PSXAutoHatchSelected","PSXAutoDelete","PSXAutoUpgrades"}) do
         features[id]={duy=function(on)
             flags[id]=on==true
+            if on and id=="PSXAutoHatch"then flags.PSXAutoHatchSelected=false end
+            if on and id=="PSXAutoHatchSelected"then flags.PSXAutoHatch=false end
             epoch+=1
             if id=="PSXAutoGingerbreadChest"then
                 if on then connectGinger()
