@@ -1590,6 +1590,9 @@ return function(context)
             report("Hatch",nil)
             return false
         end
+        -- Inventory replication is expected between every batch, not a warning.
+        -- Keep the pending guard active; only diagnose a genuinely slow result.
+        if os.clock()-request.at<10 then return true end
         report("Hatch",opened>0 and "Egg opened; waiting for pet inventory confirmation. Check native Auto Delete if this persists."
             or "Waiting for inventory confirmation; no additional egg request will be sent.")
         return true
