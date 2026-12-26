@@ -1236,6 +1236,11 @@ return function(context)
         if #joined==0 then report("Farm","The game refused this target.");return end
         if sendFirst then ginger.retryAt=nil;report("Gingerbread",nil)end
         target={id=id,pets=joined,area=area,pos=best.POS,chest=chestName}
+        if sendFirst then
+            ginger.dispatched=(ginger.dispatched or 0)+1
+            ginger.lastDispatch={id=id,area=area,at=os.clock(),distance=(root.Position-best.POS.Position).Magnitude,
+                beforeApproach=true,brokenBefore=save().RebornGingerbreadChests or 0}
+        end
         if chestName then report("Chest",nil)end
         for _,uid in ipairs(joined) do
             local state=states[uid]
@@ -1261,6 +1266,7 @@ return function(context)
                 if pet and not arrived[uid] then
                     if states[uid] and states[uid].arrived==true then
                         fire("Farm Coin",id,uid)
+                        if sendFirst then ginger.attacks=(ginger.attacks or 0)+1;ginger.lastAttackTarget=id end
                         arrived[uid]=true
                     end
                 end
@@ -1466,10 +1472,10 @@ return function(context)
         return os.clock()>=(hatchClock.nextAt or 0)and (L.Variables.OpeningEgg or 0)<=0
             and not L.Variables.AutoHatchEnabled
     end
-    local function hatchBatch(remaining,free,affordable)
+    local function hatchBatch(remaining,free,affordable,strictQuota)
         local caps=hatchCapabilities()
         if remaining<=0 then return 0 end
-        if caps.triple and free>=3 and (affordable or math.huge)>=3 then return 3 end
+        if caps.triple and(not strictQuota or remaining>=3)and free>=3 and (affordable or math.huge)>=3 then return 3 end
         return 1
     end
     local function submitHatch(egg,batch,kind,token)
@@ -1560,7 +1566,7 @@ return function(context)
         local id,dir=eggChoice(area)
         if not id then report("Hatch","Selected egg group is unavailable in "..area);return false end
         local free=(data.MaxSlots or 0)-#data.Pets
-        local batch=hatchBatch(manual and math.huge or options.PSXEggQuota-completed,free)
+        local batch=hatchBatch(manual and math.huge or options.PSXEggQuota-completed,free,nil,not manual)
         if free<1 then report("Hatch","Pet inventory is full.");return false end
         local remaining=manual and 3 or options.PSXEggQuota-completed
         -- Recheck the WHOLE outstanding quota every time. An old cycle must not
@@ -1587,7 +1593,7 @@ return function(context)
         if not manual and selectedFarmArea()~=area or (data[dir.currency] or 0)<required then return false end
         free=(data.MaxSlots or 0)-#data.Pets
         if free<1 then return false end
-        batch=hatchBatch(remaining,free,math.floor((data[dir.currency]or 0)/dir.cost))
+        batch=hatchBatch(remaining,free,math.floor((data[dir.currency]or 0)/dir.cost),not manual)
         if not hatchReady()then return true end
         local before={};for _,pet in ipairs(data.Pets) do before[pet.uid]=true end
         pendingHatch={before=before,key=key,egg=id,expected=batch,at=os.clock()}
