@@ -149,7 +149,8 @@ repeat
     local storage=game:GetService("ReplicatedStorage")
     local module=storage:FindFirstChild("Library")
     local player=game:GetService("Players").LocalPlayer
-    if game:IsLoaded()and module and player and player.Character then
+    local map=game:GetService("Workspace"):FindFirstChild("__MAP")
+    if game:IsLoaded()and module and map and player and player.Character then
         local ok,L=pcall(require,module)
         if ok and L and L.Loaded then
             local saved,data=pcall(function()return L.Save.Get()end)
@@ -177,6 +178,7 @@ end]]):format(jobId,ticket,loader))
         self.failed=tele.TeleportInitFailed:Connect(function(who,_,_,placeId)
             if self.active and who==player and placeId==game.PlaceId then failed()end
         end)
+        if callbacks.beforeTeleport then pcall(callbacks.beforeTeleport)end
         local sent=pcall(tele.TeleportToPlaceInstance,tele,game.PlaceId,jobId,player)
         if not sent then failed();return false end
         task.delay(35,function()if self.active and self.hopping and self.teleportAttempt==attempt then failed()end end)

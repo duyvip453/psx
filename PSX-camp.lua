@@ -151,7 +151,8 @@ repeat
     local storage=game:GetService("ReplicatedStorage")
     local module=storage:FindFirstChild("Library")
     local player=game:GetService("Players").LocalPlayer
-    if game:IsLoaded()and module and player and player.Character then
+    local map=game:GetService("Workspace"):FindFirstChild("__MAP")
+    if game:IsLoaded()and module and map and player and player.Character then
         local ok,L=pcall(require,module)
         if ok and L and L.Loaded then
             local saved,data=pcall(function()return L.Save.Get()end)
@@ -179,6 +180,7 @@ end]]):format(jobId,ticket,loader))
         self.failed=tele.TeleportInitFailed:Connect(function(who,_,_,placeId)
             if self.active and who==player and placeId==game.PlaceId then failed()end
         end)
+        if callbacks.beforeTeleport then pcall(callbacks.beforeTeleport)end
         local sent=pcall(tele.TeleportToPlaceInstance,tele,game.PlaceId,jobId,player)
         if not sent then failed();return false end
         task.delay(35,function()if self.active and self.hopping and self.teleportAttempt==attempt then failed()end end)
@@ -282,6 +284,7 @@ local deadline=os.clock()+45
 while L and not L.Loaded and os.clock()<deadline do task.wait(.2)end
 assert(L and L.Loaded,"PSX Library not ready")
 local raw=config.scriptUrl or "https://raw.githubusercontent.com/duyvip453/psx/main/PSX-camp.lua"
+local prepareTravel
 local client=createChestRelay(config,"camp",{loader=function(transit)
     return ([[if game.JobId==%q and not getgenv().__DuyDuyCampBooted then
 getgenv().__DuyDuyCampBooted=true
@@ -292,7 +295,7 @@ assert(loadstring(game:HttpGet(%q)))()
 end)
 if not ok then getgenv().__DuyDuyCampBooted=nil;warn("[Camp] Reload failed; rerun launcher")end
 end]]):format(transit.destination,http:JSONEncode(config),http:JSONEncode(transit),raw.."?t="..os.time())
-end})
+end,beforeTeleport=function()if prepareTravel then prepareTravel()end end})
 local active=true
 local connections,guiStates={},{}
 local root=Instance.new("ScreenGui")
@@ -309,6 +312,10 @@ local oldFps=tonumber(config.originalFps)or(type(getfpscap)=="function"and getfp
 if oldFps and oldFps>0 then config.originalFps=oldFps end
 local renderOff=pcall(function()run:Set3dRenderingEnabled(false)end)
 if type(setfpscap)=="function"then pcall(setfpscap,10)end
+prepareTravel=function()
+    if renderOff then pcall(function()run:Set3dRenderingEnabled(true)end)end
+    if oldFps and oldFps>0 and type(setfpscap)=="function"then pcall(setfpscap,oldFps)end
+end
 local function hideGui(gui)
     if gui~=root and gui:IsA("ScreenGui")and not gui.Name:lower():find("chat",1,true)then
         guiStates[gui]=gui.Enabled;pcall(function()gui.Enabled=false end)
@@ -389,8 +396,7 @@ local function stop()
     if stopped then return end;stopped=true;active=false;client:Stop();webhook:Stop()
     for _,c in ipairs(connections)do c:Disconnect()end;table.clear(connections)
     root:Destroy()
-    if renderOff then pcall(function()run:Set3dRenderingEnabled(true)end)end
-    if oldFps and oldFps>0 and type(setfpscap)=="function"then pcall(setfpscap,oldFps)end
+    prepareTravel()
     for gui,on in pairs(guiStates)do pcall(function()gui.Enabled=on end)end
     table.clear(guiStates);table.clear(pending)
 end
