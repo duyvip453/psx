@@ -76,6 +76,7 @@ return function(config,role,callbacks)
         avoid[name:lower()]=true
     end
     local self={active=true,role=role,username=player.Name,status="Connecting",sent=0,seen={},done={},history={},completions={},dynamicAvoid={},avoidVersion=-1,nextPresence=0,nextPoll=0,nextHop=0}
+    self.jobFailures={};self.deadJobs={}
     local setting="DuyDuyChestTransit_"..role
     local state
     pcall(function()
@@ -88,6 +89,8 @@ return function(config,role,callbacks)
         and type(state.savedAt)=="number"and os.time()-state.savedAt>=0 and os.time()-state.savedAt<600 then
         self.seen=state.seen or {};self.history=state.history or {}
         self.done=state.done or {}
+        self.jobFailures=state.jobFailures or {};self.deadJobs=state.deadJobs or {}
+        if state.destination==game.JobId then self.jobFailures[game.JobId]=nil;self.deadJobs[game.JobId]=nil end
         self.ticket=state.ticket
         self.completions=type(state.completions)=="table"and state.completions or {}
         for _,entry in ipairs(self.completions)do entry.nextAt=0 end
@@ -116,7 +119,8 @@ return function(config,role,callbacks)
         pcall(function()
             tele:SetTeleportSetting(setting,http:JSONEncode({role=role,placeId=game.PlaceId,destination=game.JobId,
                 savedAt=os.time(),settled=self.settled==true,goal=self.goal,ticket=self.ticket,
-                seen=self.seen,done=self.done,history=self.history,completions=self.completions}))
+                seen=self.seen,done=self.done,history=self.history,completions=self.completions,
+                jobFailures=self.jobFailures,deadJobs=self.deadJobs}))
         end)
     end
     function self:Heartbeat(clear)
@@ -156,6 +160,8 @@ return function(config,role,callbacks)
         for id,at in pairs(self.seen)do if type(at)~="number"or now-at>600 then self.seen[id]=nil end end
         for id,at in pairs(self.done)do if type(at)~="number"or now-at>3600 then self.done[id]=nil end end
         for id,at in pairs(self.history)do if type(at)~="number"or now-at>600 then self.history[id]=nil end end
+        for id,entry in pairs(self.jobFailures)do if type(entry)~="table"or now-(entry.at or 0)>86400 then self.jobFailures[id]=nil end end
+        for id,at in pairs(self.deadJobs)do if type(at)~="number"then self.deadJobs[id]=nil end end
     end
     function self:Teleport(jobId,goal,settled)
         if not self.active or self.hopping or os.clock()<self.nextHop then return false end
@@ -164,10 +170,15 @@ return function(config,role,callbacks)
             self.settled=true;self:Save();return true
         end
         prune()
+        if self.deadJobs[jobId]then
+            if self.goal and self.goal.jobId==jobId then self:Finish("abandoned")end
+            self.status="Skipped server after 2 failed joins";return false
+        end
         self.history[jobId]=os.time()
         local ticket=http:GenerateGUID(false)
         local transit={role=role,ticket=ticket,placeId=game.PlaceId,destination=jobId,goal=goal,settled=settled==true,
-            savedAt=os.time(),seen=self.seen,done=self.done,history=self.history,completions=self.completions}
+            savedAt=os.time(),seen=self.seen,done=self.done,history=self.history,completions=self.completions,
+            jobFailures=self.jobFailures,deadJobs=self.deadJobs}
         -- Capture the goal and private config in the queued launcher BEFORE teleport.
         local ok=pcall(function()
             tele:SetTeleportSetting("DuyDuyChestActiveTrip",ticket)
@@ -203,11 +214,23 @@ end]]):format(jobId,ticket,loader))
         self.ticket=ticket;self.hopping=true;self.status="Joining selected server";self.history[jobId]=os.time()
         self.teleportAttempt=(self.teleportAttempt or 0)+1
         local attempt=self.teleportAttempt
+        local failedOnce=false
         if self.failed then self.failed:Disconnect()end
         local function failed()
-            if self.teleportAttempt~=attempt or not self.active then return end
+            if self.teleportAttempt~=attempt or not self.active or failedOnce then return end
+            failedOnce=true
             self.hopping=false;self.nextHop=os.clock()+8;self.status="Teleport failed; retrying"
             if self.failed then self.failed:Disconnect();self.failed=nil end
+            pcall(function()if tele:GetTeleportSetting("DuyDuyChestActiveTrip")==ticket then tele:SetTeleportSetting("DuyDuyChestActiveTrip","")end end)
+            local previous=self.jobFailures[jobId]
+            local count=(previous and previous.count or 0)+1
+            self.jobFailures[jobId]={count=count,at=os.time()}
+            if count>=2 then
+                self.deadJobs[jobId]=os.time();self.nextHop=0
+                if self.goal and self.goal.jobId==jobId then self:Finish("abandoned")end
+                self.status="Skipped server after 2 failed joins"
+            end
+            self:Save()
             self:Heartbeat(true)
         end
         self.failed=tele.TeleportInitFailed:Connect(function(who,_,_,placeId)
@@ -240,7 +263,7 @@ end]]):format(jobId,ticket,loader))
             if not ok or type(data)~="table"or type(data.data)~="table"then self.status="Public server list unavailable";return false end
             for _,row in ipairs(data.data)do
                 if type(row.id)=="string"and type(row.playing)=="number"and type(row.maxPlayers)=="number"
-                    and row.playing<row.maxPlayers and not blocked[row.id]
+                    and row.playing<row.maxPlayers and not blocked[row.id]and not self.deadJobs[row.id]
                     and(role~="camp"or row.playing<=1)
                     and(not self.history[row.id]or os.time()-self.history[row.id]>120)then candidates[#candidates+1]=row end
             end
@@ -270,6 +293,7 @@ end]]):format(jobId,ticket,loader))
                 and(pass==1 and event.claimedBy==player.Name or pass>1 and not event.claimedBy
                     and(pass==2 and event.jobId==game.JobId or pass==3 and event.jobId~=game.JobId))
                 and not event.completedAt and not self.done[event.eventId]
+                and not self.deadJobs[event.jobId]
                 and(not self.seen[event.eventId]or event.claimedBy==player.Name)and validate(event)then
                 self.claiming=event
                 local claimed,why,code=call("/claim","POST",{eventId=event.eventId,consumer=player.Name})
@@ -286,7 +310,7 @@ end]]):format(jobId,ticket,loader))
         local result,err=call("/publish","POST",event)
         if result then if not result.duplicate then self.sent+=1 end;self.status="Chest reported: "..event.zone
         else self.status=err end
-        return result~=nil
+        return result~=nil,result and result.duplicate==true
     end
     function self:ClearGoal()
         self.goal=nil;self.settled=true;self:Save()

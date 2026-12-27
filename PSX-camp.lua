@@ -88,14 +88,15 @@ end
 end)()
 local createCampWebhook=(function()
 -- Private URL stays in launcher memory/teleport config, never in diagnostics.
-return function(url,http,requestFn,username)
-    local self={active=true,sent=0,failed=0,status="Off",queue={}}
+return function(url,http,requestFn,username,memory)
+    memory=memory or {};memory.queue=memory.queue or {};memory.seen=memory.seen or {}
+    local self={active=true,sent=0,failed=0,status="Off",queue=memory.queue}
     url=type(url)=="string"and url or ""
     local valid=url:match("^https://discord%.com/api/webhooks/%d+/[%w_%-]+$")
         or url:match("^https://discordapp%.com/api/webhooks/%d+/[%w_%-]+$")
     self.enabled=valid~=nil and type(requestFn)=="function"
     if url~=""then self.status=self.enabled and "Ready"or "Invalid config"end
-    local seen={}
+    local seen=memory.seen
     function self:Enqueue(event)
         if not self.active or not self.enabled or seen[event.eventId]then return end
         for id,at in pairs(seen)do if os.time()-at>120 then seen[id]=nil end end
@@ -108,7 +109,7 @@ return function(url,http,requestFn,username)
         local item=self.queue[1]
         if not item or os.clock()<item.nextAt then return end
         local event=item.event
-        if os.time()-event.spawnAt>85 then table.remove(self.queue,1);self.failed+=1;return end
+        if item.inFlight or os.time()-event.spawnAt>85 then table.remove(self.queue,1);self.failed+=1;return end
         local body={username="PSX Chest Camp",allowed_mentions={parse={}},embeds={{
             title="Gingerbread Chest xuất hiện!",color=15105570,
             fields={{name="Account",value=tostring(username),inline=true},
@@ -120,18 +121,21 @@ return function(url,http,requestFn,username)
             timestamp=os.date("!%Y-%m-%dT%H:%M:%SZ",event.spawnAt),
         }}}
         item.attempts+=1
+        item.inFlight=true
         local ok,res=pcall(function()
-            return requestFn({Url=url,Method="POST",Headers={["Content-Type"]="application/json"},Body=http:JSONEncode(body)})
+            return requestFn({Url=url.."?wait=true",Method="POST",Headers={["Content-Type"]="application/json"},Body=http:JSONEncode(body)})
         end)
         if not self.active then return end
         local code=ok and type(res)=="table"and tonumber(res.StatusCode or res.Status)or nil
         if code and code>=200 and code<300 then
             table.remove(self.queue,1);self.sent+=1;self.status="Sent";return
         end
-        self.status="Retry"
-        if item.attempts>=3 or code and code>=400 and code<500 and code~=429 then
-            table.remove(self.queue,1);self.failed+=1;self.status="Failed";return
+        -- Only 429 proves Discord rejected this attempt. Transport/5xx may have
+        -- accepted the message already; resending those can create duplicates.
+        if code~=429 or item.attempts>=3 then
+            table.remove(self.queue,1);self.failed+=1;self.status=code and code>=400 and code<500 and "Failed"or "Unconfirmed";return
         end
+        item.inFlight=false;self.status="Retry"
         local delay=2^item.attempts
         if code==429 then
             local decoded
@@ -140,7 +144,7 @@ return function(url,http,requestFn,username)
         end
         item.nextAt=os.clock()+math.max(delay or 2,1)
     end
-    function self:Stop()self.active=false;table.clear(self.queue);table.clear(seen)end
+    function self:Stop()self.active=false end
     return self
 end
 
@@ -166,6 +170,7 @@ return function(config,role,callbacks)
         avoid[name:lower()]=true
     end
     local self={active=true,role=role,username=player.Name,status="Connecting",sent=0,seen={},done={},history={},completions={},dynamicAvoid={},avoidVersion=-1,nextPresence=0,nextPoll=0,nextHop=0}
+    self.jobFailures={};self.deadJobs={}
     local setting="DuyDuyChestTransit_"..role
     local state
     pcall(function()
@@ -178,6 +183,8 @@ return function(config,role,callbacks)
         and type(state.savedAt)=="number"and os.time()-state.savedAt>=0 and os.time()-state.savedAt<600 then
         self.seen=state.seen or {};self.history=state.history or {}
         self.done=state.done or {}
+        self.jobFailures=state.jobFailures or {};self.deadJobs=state.deadJobs or {}
+        if state.destination==game.JobId then self.jobFailures[game.JobId]=nil;self.deadJobs[game.JobId]=nil end
         self.ticket=state.ticket
         self.completions=type(state.completions)=="table"and state.completions or {}
         for _,entry in ipairs(self.completions)do entry.nextAt=0 end
@@ -206,7 +213,8 @@ return function(config,role,callbacks)
         pcall(function()
             tele:SetTeleportSetting(setting,http:JSONEncode({role=role,placeId=game.PlaceId,destination=game.JobId,
                 savedAt=os.time(),settled=self.settled==true,goal=self.goal,ticket=self.ticket,
-                seen=self.seen,done=self.done,history=self.history,completions=self.completions}))
+                seen=self.seen,done=self.done,history=self.history,completions=self.completions,
+                jobFailures=self.jobFailures,deadJobs=self.deadJobs}))
         end)
     end
     function self:Heartbeat(clear)
@@ -246,6 +254,8 @@ return function(config,role,callbacks)
         for id,at in pairs(self.seen)do if type(at)~="number"or now-at>600 then self.seen[id]=nil end end
         for id,at in pairs(self.done)do if type(at)~="number"or now-at>3600 then self.done[id]=nil end end
         for id,at in pairs(self.history)do if type(at)~="number"or now-at>600 then self.history[id]=nil end end
+        for id,entry in pairs(self.jobFailures)do if type(entry)~="table"or now-(entry.at or 0)>86400 then self.jobFailures[id]=nil end end
+        for id,at in pairs(self.deadJobs)do if type(at)~="number"then self.deadJobs[id]=nil end end
     end
     function self:Teleport(jobId,goal,settled)
         if not self.active or self.hopping or os.clock()<self.nextHop then return false end
@@ -254,10 +264,15 @@ return function(config,role,callbacks)
             self.settled=true;self:Save();return true
         end
         prune()
+        if self.deadJobs[jobId]then
+            if self.goal and self.goal.jobId==jobId then self:Finish("abandoned")end
+            self.status="Skipped server after 2 failed joins";return false
+        end
         self.history[jobId]=os.time()
         local ticket=http:GenerateGUID(false)
         local transit={role=role,ticket=ticket,placeId=game.PlaceId,destination=jobId,goal=goal,settled=settled==true,
-            savedAt=os.time(),seen=self.seen,done=self.done,history=self.history,completions=self.completions}
+            savedAt=os.time(),seen=self.seen,done=self.done,history=self.history,completions=self.completions,
+            jobFailures=self.jobFailures,deadJobs=self.deadJobs}
         -- Capture the goal and private config in the queued launcher BEFORE teleport.
         local ok=pcall(function()
             tele:SetTeleportSetting("DuyDuyChestActiveTrip",ticket)
@@ -293,11 +308,23 @@ end]]):format(jobId,ticket,loader))
         self.ticket=ticket;self.hopping=true;self.status="Joining selected server";self.history[jobId]=os.time()
         self.teleportAttempt=(self.teleportAttempt or 0)+1
         local attempt=self.teleportAttempt
+        local failedOnce=false
         if self.failed then self.failed:Disconnect()end
         local function failed()
-            if self.teleportAttempt~=attempt or not self.active then return end
+            if self.teleportAttempt~=attempt or not self.active or failedOnce then return end
+            failedOnce=true
             self.hopping=false;self.nextHop=os.clock()+8;self.status="Teleport failed; retrying"
             if self.failed then self.failed:Disconnect();self.failed=nil end
+            pcall(function()if tele:GetTeleportSetting("DuyDuyChestActiveTrip")==ticket then tele:SetTeleportSetting("DuyDuyChestActiveTrip","")end end)
+            local previous=self.jobFailures[jobId]
+            local count=(previous and previous.count or 0)+1
+            self.jobFailures[jobId]={count=count,at=os.time()}
+            if count>=2 then
+                self.deadJobs[jobId]=os.time();self.nextHop=0
+                if self.goal and self.goal.jobId==jobId then self:Finish("abandoned")end
+                self.status="Skipped server after 2 failed joins"
+            end
+            self:Save()
             self:Heartbeat(true)
         end
         self.failed=tele.TeleportInitFailed:Connect(function(who,_,_,placeId)
@@ -330,7 +357,7 @@ end]]):format(jobId,ticket,loader))
             if not ok or type(data)~="table"or type(data.data)~="table"then self.status="Public server list unavailable";return false end
             for _,row in ipairs(data.data)do
                 if type(row.id)=="string"and type(row.playing)=="number"and type(row.maxPlayers)=="number"
-                    and row.playing<row.maxPlayers and not blocked[row.id]
+                    and row.playing<row.maxPlayers and not blocked[row.id]and not self.deadJobs[row.id]
                     and(role~="camp"or row.playing<=1)
                     and(not self.history[row.id]or os.time()-self.history[row.id]>120)then candidates[#candidates+1]=row end
             end
@@ -360,6 +387,7 @@ end]]):format(jobId,ticket,loader))
                 and(pass==1 and event.claimedBy==player.Name or pass>1 and not event.claimedBy
                     and(pass==2 and event.jobId==game.JobId or pass==3 and event.jobId~=game.JobId))
                 and not event.completedAt and not self.done[event.eventId]
+                and not self.deadJobs[event.jobId]
                 and(not self.seen[event.eventId]or event.claimedBy==player.Name)and validate(event)then
                 self.claiming=event
                 local claimed,why,code=call("/claim","POST",{eventId=event.eventId,consumer=player.Name})
@@ -376,7 +404,7 @@ end]]):format(jobId,ticket,loader))
         local result,err=call("/publish","POST",event)
         if result then if not result.duplicate then self.sent+=1 end;self.status="Chest reported: "..event.zone
         else self.status=err end
-        return result~=nil
+        return result~=nil,result and result.duplicate==true
     end
     function self:ClearGoal()
         self.goal=nil;self.settled=true;self:Save()
@@ -426,8 +454,14 @@ local http=game:GetService("HttpService")
 local players=game:GetService("Players")
 local player=players.LocalPlayer
 while not player do players:GetPropertyChangedSignal("LocalPlayer"):Wait();player=players.LocalPlayer end
+-- Data-only receipts survive re-execution in this job; old workers are stopped above.
+local memory=env.DuyDuyCampReports
+if type(memory)~="table"or memory.jobId~=game.JobId then
+    memory={jobId=game.JobId,reported={},outbox={},webhook={}}
+    env.DuyDuyCampReports=memory
+end
 local webhook=createCampWebhook(config.webhook,http,
-    request or http_request or env.http and env.http.request or syn and syn.request,player.Name)
+    request or http_request or env.http and env.http.request or syn and syn.request,player.Name,memory.webhook)
 local pg=player:WaitForChild("PlayerGui")
 local L=require(game.ReplicatedStorage:WaitForChild("Library",30))
 local deadline=os.clock()+45
@@ -499,7 +533,7 @@ task.spawn(function()
         task.wait(.03)
     end
 end)
-local reported,outbox={},{}
+local reported,outbox=memory.reported,memory.outbox
 local function notice(area,world,id)
     if not active or type(area)~="string"then return end
     local dir=L.Directory.Areas[area]
@@ -507,13 +541,17 @@ local function notice(area,world,id)
     local previous=reported[area]
     if previous then
         if id and previous.id==id then return end
-        if os.clock()-previous.at<5 and(not id or not previous.id)then previous.id=previous.id or id;return end
+        if (not previous.removedAt and previous.id and not id)
+            or os.time()-previous.at<120 and(not id or not previous.id)then
+            previous.id=previous.id or id
+            previous.event.chestId=previous.id
+            return
+        end
     end
-    reported[area]={at=os.clock(),id=id}
     local event={eventId=game.JobId..":"..http:GenerateGUID(false),placeId=game.PlaceId,jobId=game.JobId,
         world=dir.world,zone=area,chest="Gingerbread Chest",chestId=id,reporter=player.Name,spawnAt=os.time()}
     outbox[#outbox+1]=event
-    webhook:Enqueue(event)
+    reported[area]={at=os.time(),id=id,event=event}
 end
 local function chat(message)
     local text=tostring(message):gsub("<[^>]*>",""):gsub("&amp;","&")
@@ -526,6 +564,11 @@ connections[#connections+1]=game:GetService("TextChatService").MessageReceived:C
 end)
 connections[#connections+1]=L.Network.Fired("Add Coin"):Connect(function(id,row)
     if type(row)=="table"and row.n=="Gingerbread Chest"then notice(row.a,row.w,tostring(id))end
+end)
+connections[#connections+1]=L.Network.Fired("Remove Coin"):Connect(function(id)
+    for _,entry in pairs(reported)do
+        if entry.id==tostring(id)then entry.removedAt=os.time()end
+    end
 end)
 local folder
 local function watchCoins()
@@ -562,7 +605,15 @@ task.spawn(function()
     while active do
         if #outbox>0 then
             local event=outbox[1]
-            if os.time()-event.spawnAt>85 or client:Publish(event)then table.remove(outbox,1)else task.wait(2)end
+            if os.time()-event.spawnAt>85 then table.remove(outbox,1)
+            else
+                local accepted,duplicate=client:Publish(event)
+                if not active then break end
+                if accepted then
+                    if not duplicate then webhook:Enqueue(event)end
+                    table.remove(outbox,1)
+                else task.wait(2)end
+            end
         else task.wait(.1)end
     end
 end)
