@@ -165,7 +165,7 @@ return function(config,role,callbacks)
         assert(type(name)=="string"and #name>=3 and #name<=20 and name:match("^[%w_]+$"),"Invalid username in relay.avoid")
         avoid[name:lower()]=true
     end
-    local self={active=true,role=role,username=player.Name,status="Connecting",sent=0,seen={},history={},completions={},nextPresence=0,nextPoll=0,nextHop=0}
+    local self={active=true,role=role,username=player.Name,status="Connecting",sent=0,seen={},history={},completions={},dynamicAvoid={},avoidVersion=-1,nextPresence=0,nextPoll=0,nextHop=0}
     local setting="DuyDuyChestTransit_"..role
     local state
     pcall(function()
@@ -198,7 +198,8 @@ return function(config,role,callbacks)
     end
     function self:Call(...)return call(...)end
     local function presence()
-        return {username=player.Name,role=role,placeId=game.PlaceId,jobId=game.JobId}
+        return {username=player.Name,role=role,placeId=game.PlaceId,jobId=game.JobId,
+            avoidVersion=role=="camp"and self.avoidVersion or nil,activeEventId=role=="hop"and self.goal and self.goal.eventId or nil}
     end
     function self:Save()
         pcall(function()
@@ -213,6 +214,13 @@ return function(config,role,callbacks)
         local data=presence();data.clearReservation=clear==true
         local result,err=call("/presence","POST",data)
         if not result then self.status=err;self.nextPresence=os.clock()+5 end
+        if role=="camp"and result and type(result.avoidPlayers)=="table"then
+            self.dynamicAvoid={}
+            for _,name in ipairs(result.avoidPlayers)do
+                if type(name)=="string"and name:match("^[%w_]+$")then self.dynamicAvoid[name:lower()]=true end
+            end
+            self.avoidVersion=tonumber(result.avoidVersion)or self.avoidVersion
+        end
         local directive=result and result.directive
         if role=="camp"and type(directive)=="table"and directive.reason=="chest_missing"
             and directive.jobId==game.JobId and directive.placeId==game.PlaceId
@@ -224,6 +232,11 @@ return function(config,role,callbacks)
     function self:Collision()
         for _,other in ipairs(players:GetPlayers())do
             if other~=player and avoid[other.Name:lower()]then return other.Name end
+        end
+    end
+    function self:Competitor()
+        for _,other in ipairs(players:GetPlayers())do
+            if other~=player and self.dynamicAvoid[other.Name:lower()]then return other.Name end
         end
     end
     local function prune()
@@ -300,7 +313,8 @@ end]]):format(jobId,ticket,loader))
         if not rows then self.status=err;return false end
         local blocked={[game.JobId]=true}
         for _,m in ipairs(rows.members or {})do
-            if m.placeId==game.PlaceId and m.username:lower()~=player.Name:lower()and avoid[m.username:lower()]then
+            if m.placeId==game.PlaceId and m.username:lower()~=player.Name:lower()
+                and(avoid[m.username:lower()]or role=="camp"and self.dynamicAvoid[m.username:lower()])then
                 blocked[m.jobId]=true;if m.reservedJobId then blocked[m.reservedJobId]=true end
             end
         end
@@ -362,11 +376,11 @@ end]]):format(jobId,ticket,loader))
     function self:ClearGoal()
         self.goal=nil;self.settled=true;self:Save()
     end
-    function self:Finish(outcome)
+    function self:Finish(outcome,avoidPlayers)
         local goal=self.goal
         if goal then
             self.seen[goal.eventId]=os.time()
-            self.completions[#self.completions+1]={eventId=goal.eventId,consumer=player.Name,outcome=outcome,at=os.time(),nextAt=0}
+            self.completions[#self.completions+1]={eventId=goal.eventId,consumer=player.Name,outcome=outcome,avoidPlayers=avoidPlayers,at=os.time(),nextAt=0}
         end
         self.claiming=nil;self:ClearGoal()
     end
@@ -375,7 +389,7 @@ end]]):format(jobId,ticket,loader))
         if not entry then return true end
         if os.clock()<(entry.nextAt or 0)then return false end
         if os.time()-(entry.at or 0)>600 then table.remove(self.completions,1);self:Save();return #self.completions==0 end
-        local result,err,code=call("/complete","POST",{eventId=entry.eventId,consumer=entry.consumer,outcome=entry.outcome})
+        local result,err,code=call("/complete","POST",{eventId=entry.eventId,consumer=entry.consumer,outcome=entry.outcome,avoidPlayers=entry.avoidPlayers})
         if result or code==410 or code==409 then
             table.remove(self.completions,1);self:Save();return #self.completions==0
         end
@@ -491,7 +505,7 @@ local function notice(area,world,id)
     end
     reported[area]={at=os.clock(),id=id}
     local event={eventId=game.JobId..":"..http:GenerateGUID(false),placeId=game.PlaceId,jobId=game.JobId,
-        world=dir.world,zone=area,chest="Gingerbread Chest",chestId=id,spawnAt=os.time()}
+        world=dir.world,zone=area,chest="Gingerbread Chest",chestId=id,reporter=player.Name,spawnAt=os.time()}
     outbox[#outbox+1]=event
     webhook:Enqueue(event)
 end
@@ -560,7 +574,9 @@ task.spawn(function()
                 arrivalChecked=true
                 if client:Collision()then client.relocate=true end
             end
-            if not client.settled or population>limit or client.relocate then client:HopLow()end
+            local competitor=client:Competitor()
+            if competitor then client.status="Avoiding reported player: "..competitor end
+            if not client.settled or population>limit or client.relocate or competitor then client:HopLow()end
             if os.clock()>=nextInput then
                 nextInput=os.clock()+30
                 if not game:GetService("UserInputService"):GetFocusedTextBox()then

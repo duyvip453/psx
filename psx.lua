@@ -75,7 +75,7 @@ return function(config,role,callbacks)
         assert(type(name)=="string"and #name>=3 and #name<=20 and name:match("^[%w_]+$"),"Invalid username in relay.avoid")
         avoid[name:lower()]=true
     end
-    local self={active=true,role=role,username=player.Name,status="Connecting",sent=0,seen={},history={},completions={},nextPresence=0,nextPoll=0,nextHop=0}
+    local self={active=true,role=role,username=player.Name,status="Connecting",sent=0,seen={},history={},completions={},dynamicAvoid={},avoidVersion=-1,nextPresence=0,nextPoll=0,nextHop=0}
     local setting="DuyDuyChestTransit_"..role
     local state
     pcall(function()
@@ -108,7 +108,8 @@ return function(config,role,callbacks)
     end
     function self:Call(...)return call(...)end
     local function presence()
-        return {username=player.Name,role=role,placeId=game.PlaceId,jobId=game.JobId}
+        return {username=player.Name,role=role,placeId=game.PlaceId,jobId=game.JobId,
+            avoidVersion=role=="camp"and self.avoidVersion or nil,activeEventId=role=="hop"and self.goal and self.goal.eventId or nil}
     end
     function self:Save()
         pcall(function()
@@ -123,6 +124,13 @@ return function(config,role,callbacks)
         local data=presence();data.clearReservation=clear==true
         local result,err=call("/presence","POST",data)
         if not result then self.status=err;self.nextPresence=os.clock()+5 end
+        if role=="camp"and result and type(result.avoidPlayers)=="table"then
+            self.dynamicAvoid={}
+            for _,name in ipairs(result.avoidPlayers)do
+                if type(name)=="string"and name:match("^[%w_]+$")then self.dynamicAvoid[name:lower()]=true end
+            end
+            self.avoidVersion=tonumber(result.avoidVersion)or self.avoidVersion
+        end
         local directive=result and result.directive
         if role=="camp"and type(directive)=="table"and directive.reason=="chest_missing"
             and directive.jobId==game.JobId and directive.placeId==game.PlaceId
@@ -134,6 +142,11 @@ return function(config,role,callbacks)
     function self:Collision()
         for _,other in ipairs(players:GetPlayers())do
             if other~=player and avoid[other.Name:lower()]then return other.Name end
+        end
+    end
+    function self:Competitor()
+        for _,other in ipairs(players:GetPlayers())do
+            if other~=player and self.dynamicAvoid[other.Name:lower()]then return other.Name end
         end
     end
     local function prune()
@@ -210,7 +223,8 @@ end]]):format(jobId,ticket,loader))
         if not rows then self.status=err;return false end
         local blocked={[game.JobId]=true}
         for _,m in ipairs(rows.members or {})do
-            if m.placeId==game.PlaceId and m.username:lower()~=player.Name:lower()and avoid[m.username:lower()]then
+            if m.placeId==game.PlaceId and m.username:lower()~=player.Name:lower()
+                and(avoid[m.username:lower()]or role=="camp"and self.dynamicAvoid[m.username:lower()])then
                 blocked[m.jobId]=true;if m.reservedJobId then blocked[m.reservedJobId]=true end
             end
         end
@@ -272,11 +286,11 @@ end]]):format(jobId,ticket,loader))
     function self:ClearGoal()
         self.goal=nil;self.settled=true;self:Save()
     end
-    function self:Finish(outcome)
+    function self:Finish(outcome,avoidPlayers)
         local goal=self.goal
         if goal then
             self.seen[goal.eventId]=os.time()
-            self.completions[#self.completions+1]={eventId=goal.eventId,consumer=player.Name,outcome=outcome,at=os.time(),nextAt=0}
+            self.completions[#self.completions+1]={eventId=goal.eventId,consumer=player.Name,outcome=outcome,avoidPlayers=avoidPlayers,at=os.time(),nextAt=0}
         end
         self.claiming=nil;self:ClearGoal()
     end
@@ -285,7 +299,7 @@ end]]):format(jobId,ticket,loader))
         if not entry then return true end
         if os.clock()<(entry.nextAt or 0)then return false end
         if os.time()-(entry.at or 0)>600 then table.remove(self.completions,1);self:Save();return #self.completions==0 end
-        local result,err,code=call("/complete","POST",{eventId=entry.eventId,consumer=entry.consumer,outcome=entry.outcome})
+        local result,err,code=call("/complete","POST",{eventId=entry.eventId,consumer=entry.consumer,outcome=entry.outcome,avoidPlayers=entry.avoidPlayers})
         if result or code==410 or code==409 then
             table.remove(self.completions,1);self:Save();return #self.completions==0
         end
@@ -1457,6 +1471,16 @@ end)()
             and(not chestName or model:GetAttribute("Name")==chestName)
             and not model:GetAttribute("IsFalling")and model:GetAttribute("HasLanded")==true
     end
+    local function sendAssignedAttack(model,owned,uid)
+        if not active or not farmActive()or target~=owned or not liveFarmCoin(model,owned.area,owned.chest)then return false end
+        fire("Farm Coin",owned.id,uid)
+        owned.lastAttackAt=os.clock()
+        owned.attackSent=owned.attackSent or {};owned.attackSent[uid]=true
+        if owned.chest=="Gingerbread Chest"then
+            ginger.attacks=(ginger.attacks or 0)+1;ginger.lastAttackTarget=owned.id;ginger.lastAttackAt=os.clock()
+        end
+        return true
+    end
     local function watchFarmTarget(model,owned)
         local now=os.clock()
         local hp=model:GetAttribute("Health")
@@ -1481,7 +1505,10 @@ end)()
             if wanted[uid]and workspace.__THINGS.Pets:FindFirstChild(uid)
                 and state and state.farming==true and state.target==owned.pos then
                 assigned+=1
-                if state.arrived==true then attacking[#attacking+1]=uid else moving+=1 end
+                if state.arrived==true then
+                    if not(owned.attackSent and owned.attackSent[uid])then sendAssignedAttack(model,owned,uid)end
+                    if owned.attackSent and owned.attackSent[uid]then attacking[#attacking+1]=uid end
+                else moving+=1 end
             end
         end
         owned.started=#attacking>0
@@ -1494,12 +1521,12 @@ end)()
             owned.missingAt=owned.missingAt or now
             if now-owned.missingAt>=2 then return false,equipmentChanged and "Equipped pets changed"or "Pet assignment interrupted"end
         else owned.missingAt=nil end
-        if moving>0 and now-(owned.dispatchedAt or now)>=13 then return false,"Pet arrival timed out"end
+        if moving>0 and now-(owned.dispatchedAt or now)>=30 then return false,"Pet arrival timed out"end
         if #attacking==0 then
             if moving>0 or owned.missingAt and now-owned.missingAt<2 then return true end
             return false,"No pets attacking"
         end
-        if runtime.farm.healthAge>=8 and moving==0 then
+        if runtime.farm.healthAge>=8 and moving==0 and now-(owned.lastAttackAt or owned.dispatchedAt or now)>=8 then
             if owned.nudged then return false,"Chest HP is not decreasing"end
             -- Only re-send to pets still assigned and arrived at THIS live chest.
             for _,uid in ipairs(attacking)do
@@ -1615,7 +1642,7 @@ end)()
         if #joined==0 then report("Farm","The game refused this target.");return end
         if sendFirst then ginger.retryAt=nil;report("Gingerbread",nil)end
         target={id=id,pets=joined,area=area,pos=best.POS,chest=chestName,
-            dispatchedAt=os.clock(),health=best:GetAttribute("Health"),healthAt=os.clock(),equippedIds={}}
+            dispatchedAt=os.clock(),health=best:GetAttribute("Health"),healthAt=os.clock(),equippedIds={},attackSent={}}
         for _,uid in ipairs(ids)do target.equippedIds[uid]=true end
         runtime.farm.alive=true;runtime.farm.attacking=0;runtime.farm.stage="Pets travelling"
         farmRetry=nil
@@ -1650,8 +1677,7 @@ end)()
                     if active and epoch==token and target==ownedTarget and liveFarmCoin(best,area,chestName)
                         and states[uid]and states[uid].farming==true and states[uid].target==best.POS
                         and states[uid].arrived==true and equipped(save())[uid]then
-                        fire("Farm Coin",id,uid)
-                        if sendFirst then ginger.attacks=(ginger.attacks or 0)+1;ginger.lastAttackTarget=id end
+                        if not ownedTarget.attackSent[uid]then sendAssignedAttack(best,ownedTarget,uid)end
                         arrived[uid]=true
                     end
                 end
@@ -1719,6 +1745,41 @@ end)()
         for _,connection in ipairs(gingerConnections)do connection:Disconnect()end
         table.clear(gingerConnections)
     end
+    local nativeCoins,nativeCoinsWorld
+    local function nativeCoinRows()
+        if context.coinRows then return context.coinRows()end
+        local world=api().WorldCmds.Get()
+        if nativeCoins and nativeCoinsWorld==world then return nativeCoins end
+        nativeCoins=nil
+        if type(getsenv)~="function"or not debug or type(debug.getupvalues)~="function"then return nil end
+        local scripts=game.Players.LocalPlayer.PlayerScripts:FindFirstChild("Scripts")
+        local group=scripts and scripts:FindFirstChild("Game")
+        local scriptObject=group and group:FindFirstChild("Coins")
+        if not scriptObject then return nil end
+        local ok,env=pcall(getsenv,scriptObject)
+        if not ok or type(env.UpdateCoin)~="function"then return nil end
+        local folder=workspace.__THINGS:FindFirstChild("Coins")
+        if not folder then return nil end
+        local samples=folder:GetChildren()
+        for _,value in ipairs(debug.getupvalues(env.UpdateCoin))do
+            if type(value)=="table"then
+                for i=1,math.min(8,#samples)do
+                    local sample=samples[i]
+                    local row=value[sample.Name]or value[sample:GetAttribute("ID")]
+                    if type(row)=="table"and type(row.h)=="number"and row.n==sample:GetAttribute("Name")and row.a==sample:GetAttribute("Area")then
+                        nativeCoins=value;nativeCoinsWorld=world;return value
+                    end
+                end
+            end
+        end
+    end
+    local function markGingerRemoved(id)
+        local trip=ginger.current
+        if not trip then return end
+        local L=api()
+        if L.WorldCmds.Get()~=trip.world or L.Variables and(L.Variables.LoadingWorld or L.Variables.Teleporting)then return end
+        if trip.id and tostring(id)==tostring(trip.id)or trip.coinId and tostring(id)==tostring(trip.coinId)then trip.serverRemoved=true end
+    end
     local function connectGinger()
         if #gingerConnections>0 then return end
         local function notice(message)
@@ -1732,6 +1793,7 @@ end)()
         gingerConnections[#gingerConnections+1]=api().Network.Fired("Add Coin"):Connect(function(id,row)
             if type(row)=="table"and row.n=="Gingerbread Chest"and type(row.a)=="string"then enqueueGinger(row.a,row.w,id)end
         end)
+        gingerConnections[#gingerConnections+1]=api().Network.Fired("Remove Coin"):Connect(markGingerRemoved)
         local things=workspace:FindFirstChild("__THINGS")
         local coins=things and things:FindFirstChild("Coins")
         if coins then
@@ -1780,10 +1842,28 @@ end)()
             if not nativeTeleport(trip.area,true)or not active or epoch~=token then return true end
             trip.mapped=true;trip.arrivalAt=os.clock()
         end
+        if L.WorldCmds.Get()~=trip.world or L.WorldCmds.HasLoaded and not L.WorldCmds.HasLoaded()
+            or L.Variables and(L.Variables.LoadingWorld or L.Variables.Teleporting)then
+            trip.dataReady=false;ginger.stage="Waiting for destination data";return true
+        end
+        if not trip.dataReady then trip.dataReady=true;trip.arrivalAt=os.clock()end
+        if ginger.lastAttackTarget and tostring(ginger.lastAttackTarget)==tostring(trip.coinId or trip.id)
+            and(ginger.lastAttackAt or 0)>=trip.received then trip.attacked=true end
         local things=workspace:FindFirstChild("__THINGS")
         local folder=things and things:FindFirstChild("Coins")
         if not folder then ginger.stage="Waiting for breakable data";return true end
+        local rows=nativeCoinRows()
+        local row=rows and trip.id and(rows[trip.id]or rows[tonumber(trip.id)])
+        if rows and not trip.id then
+            for id,value in pairs(rows)do
+                if type(value)=="table"and value.n=="Gingerbread Chest"and value.a==trip.area and type(value.h)=="number"and value.h>0 then
+                    trip.id=tostring(id);row=value;break
+                end
+            end
+        end
+        local nativeAlive=type(row)=="table"and row.n=="Gingerbread Chest"and row.a==trip.area and type(row.h)=="number"and row.h>0
         local model=trip.id and folder:FindFirstChild(trip.id)
+        local deadModel=model and type(model:GetAttribute("Health"))=="number"and model:GetAttribute("Health")<=0
         if model and(model:GetAttribute("Name")~="Gingerbread Chest"
             or model:GetAttribute("Area")~=trip.area or(model:GetAttribute("Health")or 0)<=0)then model=nil end
         if not trip.id then
@@ -1793,12 +1873,14 @@ end)()
             end
         end
         if not model then
-            if trip.found or os.clock()-(trip.arrivalAt or os.clock())>15 then
+            local confirmed=trip.serverRemoved or not nativeAlive and(deadModel or rows~=nil)
+            if confirmed and(trip.found or os.clock()-(trip.arrivalAt or os.clock())>15)then
+                trip.outcome=trip.attacked and "finished"or "missing"
                 finishGinger("Chest gone; resuming previous tasks");return false
             end
-            ginger.stage="Waiting for chest data";return true
+            ginger.stage=nativeAlive and "Chest alive; waiting for its model"or "Verifying chest data";return true
         end
-        trip.found=true
+        trip.found=true;trip.coinId=model:GetAttribute("ID")or model.Name
         if not active or epoch~=token then return true end
         farmStep(trip.area,token,"Gingerbread Chest",true,trip.id)
         if target and target.chest=="Gingerbread Chest"then
@@ -2645,7 +2727,7 @@ end]]):format(tostring(game.PlaceId),json,url))
     end
     -- [PSX-RELAY-HOP] One saved target across server changes; idle server avoidance
     -- never blocks the reporting scout's server during an actual chest trip.
-    local relayClient,relayWorker
+    local relayClient,relayWorker,relayRemoval
     local function validRelayGoal(event)
         local L=api();local dir=type(event.zone)=="string"and L.Directory.Areas[event.zone]
         return dir and event.world==dir.world and L.RebornLock.AreaOpen(event.zone)
@@ -2676,13 +2758,18 @@ end]]):format(transit.destination,http:JSONEncode(launch),http:JSONEncode(transi
         owned.leave=false
         owned.initialPlacement=not owned.goal and not owned.settled
         runtime.relay=owned
+        relayRemoval=api().Network.Fired("Remove Coin"):Connect(markGingerRemoved)
         relayWorker=task.spawn(function()
             while active and flags.PSXAutoHop and owned.active do
                 local ok=pcall(function()
                     owned:Heartbeat()
                     owned:FlushCompletions()
                     if not owned.goal and not owned.leave then
-                        owned:NextEvent(validRelayGoal)
+                        if owned:NextEvent(validRelayGoal)then
+                            epoch+=1
+                            local _,humanoid,root=character()
+                            if humanoid and root then humanoid:MoveTo(root.Position)end
+                        end
                         if owned.goal then owned.initialPlacement=false
                         elseif owned.initialPlacement and #owned.completions==0 then
                             owned.initialPlacement=false
@@ -2698,15 +2785,28 @@ end]]):format(transit.destination,http:JSONEncode(launch),http:JSONEncode(transi
         return owned
     end
     stopRelay=function()
+        if relayRemoval then relayRemoval:Disconnect();relayRemoval=nil end
         if relayClient then relayClient:ClearGoal();relayClient:Stop();relayClient=nil end
         if relayWorker then pcall(task.cancel,relayWorker);relayWorker=nil end
         if ginger.current and ginger.current.relay then ginger.current=nil;task.spawn(releaseTarget)end
     end
     relayChestFinished=function(reason,trip)
         if relayClient then
-            local outcome=trip and trip.mapped and reason=="Chest gone; resuming previous tasks"
+            local outcome=trip and trip.outcome or trip and trip.mapped and reason=="Chest gone; resuming previous tasks"
                 and(trip.found and "finished"or "missing")or "abandoned"
-            relayClient:Finish(outcome);relayClient.leave=false;relayClient.initialPlacement=false
+            local avoidPlayers={}
+            if outcome=="missing"then
+                local excluded={}
+                local config=context.launchConfig and context.launchConfig.relay or {}
+                for _,name in ipairs(config.avoid or{})do excluded[name:lower()]=true end
+                local goal=relayClient.goal
+                if goal and type(goal.reporter)=="string"then excluded[goal.reporter:lower()]=true end
+                local players=game:GetService("Players")
+                for _,other in ipairs(players:GetPlayers())do
+                    if other~=players.LocalPlayer and not excluded[other.Name:lower()]then avoidPlayers[#avoidPlayers+1]=other.Name end
+                end
+            end
+            relayClient:Finish(outcome,avoidPlayers);relayClient.leave=false;relayClient.initialPlacement=false
             relayClient.status=reason.."; waiting here"
         end
     end
@@ -2718,7 +2818,7 @@ end]]):format(transit.destination,http:JSONEncode(launch),http:JSONEncode(transi
             client:HopLow();return true
         end
         local goal=client.goal
-        if not goal then return true end
+        if not goal then return false end
         if not validRelayGoal(goal)then relayChestFinished("Target zone unavailable");return true end
         if goal.jobId~=game.JobId then
             if type(goal.expiresAt)=="number"and DateTime.now().UnixTimestampMillis>goal.expiresAt+30000 then
@@ -2729,7 +2829,8 @@ end]]):format(transit.destination,http:JSONEncode(launch),http:JSONEncode(transi
         end
         if not ginger.current or not ginger.current.relay then
             releaseTarget();table.clear(ginger.queue)
-            ginger.current={area=goal.zone,world=goal.world,received=os.clock(),relay=true}
+            epoch+=1;token=epoch
+            ginger.current={area=goal.zone,world=goal.world,id=goal.chestId,received=os.clock(),relay=true}
         end
         gingerStep(token)
         return true
