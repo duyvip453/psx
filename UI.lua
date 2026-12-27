@@ -274,7 +274,19 @@ end
 local featureChunk=loadModule("psx.lua",state and state.psxSource)
 local settingsChunk=loadModule("setting.lua",state and state.settingSource)
 local previous=env.DuyDuyPSXController
-if previous and previous.Stop then previous.Stop() end
+if previous and previous.Stop then
+    local ok,problem=pcall(previous.Stop)
+    if not ok then
+        -- Old third-party UI cleanup can fail after its own game workers stopped.
+        if previous.features and previous.features.Stop then pcall(previous.features.Stop)end
+        local window=previous.window
+        if window then
+            for _,connection in ipairs(window.connections or{})do pcall(function()connection:Disconnect()end)end
+            pcall(function()if window.screenGui then window.screenGui:Destroy()end end)
+        end
+        warn("[PSX UI] Previous interface cleanup failed: "..tostring(problem))
+    end
+end
 local psxContext=state and state.psxContext or {}
 if type(psxContext)~="table" then psxContext={} end
 if psxContext.startedAt==nil then psxContext.startedAt=scriptStartedAt end
@@ -386,7 +398,6 @@ local function stop()
     for _,id in ipairs(registered) do registry:Unregister(id) end
     table.clear(registered)
     gui:Destroy()
-    if controller.window then controller.window:Unload()end
 end
 controller.Stop = stop
 controller.features=features
@@ -397,32 +408,620 @@ connections[#connections+1] = gui.Destroying:Connect(stop)
 
 -- ============================================================================
 -- [UI-05] NATIVE TEMPLATES — chờ giao diện game tải xong, lỗi có cleanup
-local rayWindow
 local function buildUI()
-local raySource=state and state.rayfieldSource or game:HttpGet("https://sirius.menu/gen2")
-assert(not controller.stopped,"PSX UI initialization was replaced")
-local Rayfield=assert(loadstring(raySource,"@Rayfield"))()
-rayWindow=Rayfield:CreateWindow({name="Duy Duy PSX",subtitle="PSX",sidebarLayout=true,showName="PSX",configuration={autoSave=false,autoLoad=false}})
-if controller.stopped then rayWindow:Unload();error("PSX UI initialization was replaced")end
-local originalUnload=rayWindow.Unload
-local unloading=false
-function rayWindow:Unload()
-    if unloading then return end
-    unloading=true
-    stop()
-    originalUnload(self)
+local pg = player:WaitForChild("PlayerGui")
+-- [UI-STYLE-PS99] Frozen PS99 style from the event/rank reference.
+-- Assets/colors were recorded from HatchSettings and Message on PS99.
+-- This UI never reads the PSX panel or button templates.
+local templateStorage=Instance.new("Folder")
+templateStorage.Name="StyleTemplates"
+templateStorage.Parent=gui
+local panelTemplate=Instance.new("Frame")
+panelTemplate.Name="PS99Panel"
+panelTemplate.BackgroundColor3=Color3.new(1,1,1)
+panelTemplate.Visible=false
+panelTemplate.Parent=templateStorage
+local corner=Instance.new("UICorner")
+corner.CornerRadius=UDim.new(0.035,0)
+corner.Parent=panelTemplate
+local outline=Instance.new("UIStroke")
+outline.Color=Color3.fromRGB(42,43,49)
+outline.Thickness=4
+outline.Parent=panelTemplate
+local pattern=Instance.new("ImageLabel")
+pattern.Name="background"
+pattern.BackgroundTransparency=1
+pattern.Size=UDim2.fromScale(1,1)
+pattern.Image="rbxassetid://13581793331"
+pattern.ImageColor3=Color3.fromRGB(20,58,67)
+pattern.ImageTransparency=0.95
+pattern.ScaleType=Enum.ScaleType.Tile
+pattern.TileSize=UDim2.fromOffset(256,256)
+pattern.Parent=panelTemplate
+corner:Clone().Parent=pattern
+local panelShadow=Instance.new("ImageLabel")
+panelShadow.Name="shadow"
+panelShadow.BackgroundTransparency=1
+panelShadow.Image="rbxassetid://14001321443"
+panelShadow.ImageColor3=Color3.new(0,0,0)
+panelShadow.ImageTransparency=0.75
+panelShadow.ScaleType=Enum.ScaleType.Slice
+panelShadow.SliceCenter=Rect.new(50,50,150,150)
+panelShadow.Parent=panelTemplate
+local titleTemplate=Instance.new("TextLabel")
+titleTemplate.Name="Title"
+titleTemplate.BackgroundTransparency=1
+titleTemplate.Font=Enum.Font.FredokaOne
+titleTemplate.TextColor3=Color3.new(1,1,1)
+titleTemplate.TextScaled=true
+titleTemplate.Parent=panelTemplate
+local titleOutline=Instance.new("UIStroke")
+titleOutline.Color=Color3.fromRGB(42,43,49)
+titleOutline.Thickness=2.5
+titleOutline.Parent=titleTemplate
+local function referenceButton(name,bottom,top)
+    local source=Instance.new("ImageButton")
+    source.Name=name
+    source.Visible=false
+    source.BackgroundTransparency=1
+    source.Image="rbxassetid://14423621163"
+    source.ScaleType=Enum.ScaleType.Slice
+    source.SliceCenter=Rect.new(20,20,80,80)
+    source.SliceScale=0.65
+    source.AutoButtonColor=true
+    source.Parent=templateStorage
+    local gradient=Instance.new("UIGradient")
+    gradient.Color=ColorSequence.new(bottom,top)
+    gradient.Rotation=-90
+    gradient.Parent=source
+    local label=titleTemplate:Clone()
+    label.Name="TextLabel"
+    label.Size=UDim2.fromScale(1,1)
+    label.Parent=source
+    return source
 end
-local currentTab,currentTabName
-controller.widgets={}
+local redTemplate=referenceButton("PS99Red",Color3.fromRGB(255,2,61),Color3.fromRGB(255,39,125))
+local greenTemplate=referenceButton("PS99Green",Color3.fromRGB(92,239,0),Color3.fromRGB(163,253,28))
+local blueTemplate=referenceButton("PS99Blue",Color3.fromRGB(0,139,255),Color3.fromRGB(69,211,255))
+local dividerTemplate=nil
+
+-- 3. STYLE / KHUNG NATIVE — giữ bố cục đã chốt.
+-- [UI-06] STYLE HELPERS — clone hình thức, font, viền, gradient, header, button
+local surface = Instance.new("Frame")
+surface.Name = "Viewport"
+surface.Size = UDim2.fromScale(1,1)
+surface.BackgroundTransparency = 1
+surface.BackgroundColor3 = Color3.new(1,1,1)
+surface.Parent = gui
+
+-- Chỉ sao chép các lớp hình thức, không mang mã game hay hành động gốc theo.
+local function visualClone(source)
+    local copy = source:Clone()
+    for _, object in ipairs(copy:GetDescendants()) do
+        if object:IsA("LuaSourceContainer") then object:Destroy() end
+    end
+    return copy
+end
+local function decorate(frame, patterned, thickness)
+    for _, child in ipairs(panelTemplate:GetChildren()) do
+        if child:IsA("UICorner") or child:IsA("UIStroke")
+            or (patterned and (child.Name == "background" or child.Name == "shadow" or child.Name == "pattern")) then
+            local copy = visualClone(child)
+            if copy:IsA("UIStroke") then copy.Thickness = thickness end
+            copy.Parent = frame
+        end
+    end
+end
+local function frame(parent, name, x, y, w, h, patterned, thickness)
+    local box = Instance.new("Frame")
+    box.Name = name
+    box.BackgroundColor3 = panelTemplate.BackgroundColor3
+    box.BorderSizePixel = 0
+    box.Position = UDim2.fromOffset(x,y)
+    box.Size = UDim2.fromOffset(w,h)
+    box.ClipsDescendants = false
+    box.Parent = parent
+    decorate(box, patterned, thickness or 2)
+    return box
+end
+local function text(parent, value, x, y, w, h, dark)
+    local label = visualClone(titleTemplate)
+    for _, child in ipairs(label:GetChildren()) do
+        if not child:IsA("UIStroke") then child:Destroy() end
+    end
+    label.Name = "Label"
+    label.AnchorPoint = Vector2.zero
+    label.Position = UDim2.fromOffset(x,y)
+    label.Size = UDim2.fromOffset(w,h)
+    label.Text = value
+    label.TextScaled = true
+    label.Visible = true
+    label.BackgroundTransparency = 1
+    label.ZIndex = 5
+    if dark then
+        label.TextColor3 = Color3.fromRGB(69,70,76)
+        local outline = label:FindFirstChildOfClass("UIStroke")
+        if outline then outline:Destroy() end
+    else
+        local outline = label:FindFirstChildOfClass("UIStroke")
+        if outline then outline.Thickness = 2.5 end
+    end
+    label.Parent = parent
+    return label
+end
+local function gradientFrom(source, destination)
+    if source:IsA("ImageButton") and destination:IsA("ImageButton") then
+        destination.Image=source.Image
+        destination.ImageColor3=source.ImageColor3
+    end
+    for _, child in ipairs(destination:GetChildren()) do
+        if child:IsA("UIGradient") then child:Destroy() end
+    end
+    local gradient = source:FindFirstChildOfClass("UIGradient")
+    if gradient then gradient:Clone().Parent = destination end
+end
+local function header(parent, value, width)
+    local strip = Instance.new("Frame")
+    strip.Name = "Heading"
+    strip.BackgroundTransparency = 1
+    strip.Size = UDim2.fromOffset(width,32)
+    strip.ZIndex = 3
+    strip.Parent = parent
+    local titleWidth = math.min(width-72, math.max(150, (utf8.len(value) or #value)*13+12))
+    local label = text(strip,value,(width-titleWidth)/2,4,titleWidth,24,true)
+    label.TextXAlignment = Enum.TextXAlignment.Center
+    local lineWidth = (width-titleWidth)/2-20
+    for side=1,2 do
+        local line = dividerTemplate and visualClone(dividerTemplate) or Instance.new("Frame")
+        line.Name = "Divider"..side
+        line.AnchorPoint = Vector2.new(0,0.5)
+        line.Position = UDim2.fromOffset(side==1 and 8 or (width+titleWidth)/2+12,16)
+        line.Size = UDim2.fromOffset(lineWidth,2)
+        line.BorderSizePixel = 0
+        line.ZIndex = 3
+        if not dividerTemplate then
+            line.BackgroundColor3 = Color3.new(0,0,0)
+            line.BackgroundTransparency = 0.9
+        end
+        line.Parent = strip
+    end
+end
+local function group(parent, name, x, y, w, h)
+    local box = Instance.new("Frame")
+    box.Name = name
+    box.BackgroundTransparency = 1
+    box.Position = UDim2.fromOffset(x,y)
+    box.Size = UDim2.fromOffset(w,h)
+    box.Parent = parent
+    return box
+end
+local function button(parent, source, name, caption, x, y, w, h)
+    local copy = visualClone(source)
+    for _, child in ipairs(copy:GetChildren()) do
+        if not child:IsA("UIGradient") and not child:IsA("UICorner") and not child:IsA("UIStroke") and child.Name ~= "TextLabel" then child:Destroy() end
+    end
+    copy.Name = name
+    copy.AnchorPoint = Vector2.zero
+    copy.Position = UDim2.fromOffset(x,y)
+    copy.Size = UDim2.fromOffset(w,h)
+    copy.Visible = true
+    copy.Active = true
+    copy.Selectable = true
+    copy.ZIndex = 10
+    copy.SliceScale = 0.65
+    local label = copy:FindFirstChild("TextLabel")
+    assert(label and label:IsA("TextLabel"), "Native button template is missing its label")
+    label.Text = caption
+    copy.Parent = parent
+    return copy, label
+end
+
+-- [UI-07] MAIN PANEL — kích thước, căn tâm, bóng và co giãn màn hình
+local panel = frame(surface,"Panel",0,0,740,460,true,4)
+panel.AnchorPoint = Vector2.new(0.5,0.5)
+panel.Position = UDim2.fromScale(0.5,0.5)
+local scale = Instance.new("UIScale")
+scale.Parent = panel
+-- Bóng là sibling phía sau, tránh phủ xám lên nền trắng của panel.
+local shadow = panel:FindFirstChild("shadow")
+local shadowScale
+if shadow and shadow:IsA("ImageLabel") then
+    shadow.Name = "PanelShadow"
+    shadow.AnchorPoint = panel.AnchorPoint
+    shadow.Position = panel.Position
+    shadow.Size = UDim2.fromOffset(775,495)
+    shadow.ZIndex = 0
+    shadow.Parent = surface
+    shadowScale = Instance.new("UIScale")
+    shadowScale.Parent = shadow
+end
+local function resize()
+    local size = surface.AbsoluteSize
+    scale.Scale = math.min(0.9,(size.X-40)/740,(size.Y-100)/460)
+    scale.Scale = math.max(0.1,scale.Scale)
+    if shadowScale then shadowScale.Scale = scale.Scale end
+end
+connections[#connections+1] = surface:GetPropertyChangedSignal("AbsoluteSize"):Connect(resize)
+
+-- [UI-VISIBILITY] Both modes can hide/reopen the panel.
+do
+    local hideButton=button(panel,blueTemplate,"HideUI","−",622,8,48,38)
+    local closeButton=button(panel,redTemplate,"CloseUI","X",674,8,48,38)
+    local showButton=button(surface,greenTemplate,"ShowUI","PSX",0,0,64,38)
+    local showLabel=showButton:FindFirstChild("TextLabel")
+    if showLabel then showLabel.TextScaled=false;showLabel.TextSize=20 end
+    showButton.AnchorPoint=Vector2.new(0.5,1)
+    showButton.Position=UDim2.new(0.5,0,1,-112)
+    showButton.Visible=false
+    local function setVisible(visible)
+        panel.Visible=visible
+        if shadow then shadow.Visible=visible end
+        showButton.Visible=not visible
+    end
+    for id,callback in pairs({
+        HideUI=function()setVisible(false)end,
+        ShowUI=function()setVisible(true)end,
+    }) do
+        registry:Register(id,"button",{},callback,{name=id,tab="Window"})
+        registered[#registered+1]=id
+    end
+    connections[#connections+1]=hideButton.Activated:Connect(function()registry:Press("HideUI")end)
+    connections[#connections+1]=showButton.Activated:Connect(function()registry:Press("ShowUI")end)
+    connections[#connections+1]=closeButton.Activated:Connect(stop)
+end
+
+-- Tiêu đề và SideIcon giống Inventory: nổi trực tiếp trên mép, không có nền badge.
+-- [UI-08] BRAND — ảnh pet, khoảng cách và chữ Admin Command
+local badge = group(panel,"Brand",8,-31,350,64)
+badge.ZIndex = 20
+local logoImage="rbxassetid://14968191202"
+local logo = Instance.new("ImageLabel")
+logo.Name = "PetLogo"
+logo.Image = logoImage
+logo.BackgroundTransparency = 1
+logo.AnchorPoint = Vector2.zero
+logo.Position = UDim2.fromOffset(-17,-13)
+logo.Size = UDim2.fromOffset(83,83)
+logo.ScaleType = Enum.ScaleType.Fit
+logo.ZIndex = 22
+logo.Parent = badge
+local name = text(badge,"Duy Duy PSX",73,11,263,42)
+name.ZIndex = 22
+name.TextXAlignment = Enum.TextXAlignment.Left
+
+-- Một vùng cuộn chung cho toàn bộ nội dung; logo/tên/nút đóng giữ cố định.
+-- [UI-09] SCROLL — chỉ một vùng cuộn chung, không tạo cuộn lồng
+local scroll = Instance.new("ScrollingFrame")
+scroll.Name = "Content"
+scroll.BackgroundTransparency = 1
+scroll.BorderSizePixel = 0
+scroll.Position = UDim2.fromOffset(20,52)
+scroll.Size = UDim2.new(1,-40,1,-72)
+scroll.CanvasSize = UDim2.fromOffset(0,0)
+scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+scroll.ScrollingDirection = Enum.ScrollingDirection.Y
+scroll.ElasticBehavior = Enum.ElasticBehavior.WhenScrollable
+scroll.VerticalScrollBarInset = Enum.ScrollBarInset.Always
+scroll.ScrollBarThickness = 5
+scroll.ScrollBarImageColor3 = Color3.fromRGB(100,102,110)
+scroll.ScrollBarImageTransparency = 0.45
+scroll.Active = true
+scroll.ClipsDescendants = true
+scroll.Parent = panel
+
+-- Information 1 reads currency data; Information 2 remains available.
+-- [UI-10] INFORMATION — chỉ dựng nhãn; dữ liệu/tính toán nằm ở ST-INFO1/2.
+local informationLabels={}
+local informationBoxes={}
+local rowCounts={2,1}
+for index=1,2 do
+    local box = group(scroll,"Information"..index,(index-1)*352,0,336,0)
+    box.AutomaticSize=Enum.AutomaticSize.Y
+    informationBoxes[index]=box
+    header(box,"INFORMATION "..index,336)
+    informationLabels[index]={}
+    local rows=group(box,"Rows",8,36,320,0)
+    rows.AutomaticSize=Enum.AutomaticSize.Y
+    local layout=Instance.new("UIListLayout")
+    layout.Padding=UDim.new(0,6)
+    layout.SortOrder=Enum.SortOrder.LayoutOrder
+    layout.Parent=rows
+    for row=1,rowCounts[index] do
+        local label=text(rows,"",0,0,320,24,true)
+        label.Name="Row"..row
+        label.LayoutOrder=row
+        label.AutomaticSize=Enum.AutomaticSize.Y
+        label.TextScaled=false
+        label.TextSize=20
+        if index==2 and row==8 then label.TextSize=15 end
+        label.TextWrapped=true
+        label.RichText=true
+        label.TextXAlignment=Enum.TextXAlignment.Left
+        label.TextYAlignment=Enum.TextYAlignment.Top
+        informationLabels[index][row]=label
+    end
+end
+
+-- Read-only display of the pets currently equipped by the player.
+-- [UI-11] INVENTORY — sprite native, số lượng góc phải, tên đầy đủ xuống dòng.
+local inventory = group(scroll,"Inventory",0,266,688,0)
+inventory.AutomaticSize=Enum.AutomaticSize.Y
+header(inventory,"CHECK INVENTORY",688)
+local hint = text(inventory,"Waiting for equipped pets...",20,36,648,24,true)
+hint.TextScaled=false
+hint.TextSize=17
+hint.TextXAlignment = Enum.TextXAlignment.Center
+hint.TextColor3 = Color3.fromRGB(135,137,144)
+local petList=group(inventory,"Pets",0,66,688,0)
+petList.AutomaticSize=Enum.AutomaticSize.Y
+local petGrid=Instance.new("UIGridLayout")
+petGrid.CellSize=UDim2.new(0.25,-12,0,122)
+petGrid.CellPadding=UDim2.fromOffset(16,12)
+petGrid.FillDirectionMaxCells=4
+petGrid.SortOrder=Enum.SortOrder.LayoutOrder
+petGrid.Parent=petList
+
+-- [UI-11-DATA] One snapshot per second while visible; reuse cards by UID.
+-- All game reads stay in psx.lua, with no per-pet network requests.
+local petCards={}
+local function formatAmount(value)
+    if type(value)~="number" or value~=value or math.abs(value)==math.huge then return "Wait..." end
+    return tostring(math.floor(value)):reverse():gsub("(%d%d%d)","%1,"):reverse():gsub("^,","")
+end
+local function refreshStats()
+    if type(features.StatsSnapshot)~="function" then
+        informationLabels[1][1].Text="Diamonds: waiting for data"
+        informationLabels[1][2].Text="Coins: waiting for data"
+        hint.Text="Stats reader missing in this run. Reload the latest launcher."
+        controller.statsError="psx.lua in this run has no StatsSnapshot"
+        return
+    end
+    local snapshot=features.StatsSnapshot()
+    if controller.stopped or not snapshot then return end
+    informationLabels[1][1].Text="Diamonds: "..formatAmount(snapshot.diamonds)
+    informationLabels[1][2].Text=(snapshot.coinName or "Coins")..": "..formatAmount(snapshot.coins)
+    local seen={}
+    for index,pet in ipairs(snapshot.pets or {}) do
+        seen[pet.uid]=true
+        local card=petCards[pet.uid]
+        if not card then
+            local slot=group(petList,"Pet_"..pet.uid,0,0,160,122)
+            local icon=Instance.new("ImageLabel")
+            icon.Name="PetIcon";icon.BackgroundTransparency=1
+            icon.Size=UDim2.fromOffset(64,64);icon.Position=UDim2.new(0.5,-32,0,6)
+            icon.ScaleType=Enum.ScaleType.Fit;icon.Parent=slot
+            local label=text(slot,"",4,76,152,42,true)
+            label.Size=UDim2.new(1,-8,0,42)
+            label.TextScaled=false;label.TextSize=15;label.TextWrapped=true
+            card={slot=slot,icon=icon,label=label}
+            petCards[pet.uid]=card
+        end
+        card.slot.LayoutOrder=index
+        card.label.Text=pet.name
+        card.icon.Image=pet.icon or ""
+        local gradient=card.icon:FindFirstChildOfClass("UIGradient")
+        if pet.rainbow and not gradient then
+            gradient=Instance.new("UIGradient")
+            gradient.Color=ColorSequence.new({ColorSequenceKeypoint.new(0,Color3.fromRGB(255,100,110)),
+                ColorSequenceKeypoint.new(0.5,Color3.fromRGB(120,255,150)),ColorSequenceKeypoint.new(1,Color3.fromRGB(110,160,255))})
+            gradient.Parent=card.icon
+        elseif not pet.rainbow and gradient then gradient:Destroy() end
+    end
+    for uid,card in pairs(petCards) do
+        if not seen[uid] then card.slot:Destroy();petCards[uid]=nil end
+    end
+    hint.Text="Equipped pets: "..tostring(#(snapshot.pets or {}))
+end
+local statsElapsed=1
+local statsBusy=false
+connections[#connections+1]=game:GetService("RunService").Heartbeat:Connect(function(dt)
+    if controller.stopped or not panel.Visible or statsBusy then return end
+    statsElapsed+=dt
+    if statsElapsed<1 then return end
+    statsElapsed=0;statsBusy=true
+    local ok,problem=pcall(refreshStats)
+    statsBusy=false
+    if not ok and not controller.stopped then
+        hint.Text="Waiting for PSX data..."
+        if controller.statsError~=tostring(problem) then warn("[PSX stats] "..tostring(problem)) end
+        controller.statsError=tostring(problem)
+    elseif ok and type(features.StatsSnapshot)=="function" then controller.statsError=nil end
+end)
+
+-- Vùng chức năng; logic thực tế nằm trong psx.lua (GitHub: psx.lua).
+-- [UI-12] FUNCTIONS LAYOUT — grid và tự tăng chiều dài nội dung
+local functions = group(scroll,"Functions",0,354,688,0)
+functions.AutomaticSize = Enum.AutomaticSize.Y
+header(functions,"FUNCTIONS",688)
+local list = group(functions,"List",0,36,688,0)
+list.AutomaticSize = Enum.AutomaticSize.Y
+local padding = Instance.new("UIPadding")
+padding.PaddingLeft = UDim.new(0,8)
+padding.PaddingRight = UDim.new(0,8)
+padding.PaddingBottom = UDim.new(0,6)
+padding.Parent = list
+local sectionsLayout=Instance.new("UIListLayout")
+sectionsLayout.SortOrder=Enum.SortOrder.LayoutOrder
+sectionsLayout.Padding=UDim.new(0,18)
+sectionsLayout.Parent=list
+local currentSection
+local function nativeSection(caption)
+    local section=group(list,caption,0,0,672,0)
+    section.Size=UDim2.new(1,-16,0,0)
+    section.AutomaticSize=Enum.AutomaticSize.Y
+    section.LayoutOrder=#list:GetChildren()
+    header(section,caption,656)
+    currentSection=group(section,"Controls",0,40,656,0)
+    currentSection.AutomaticSize=Enum.AutomaticSize.Y
+    local layout=Instance.new("UIGridLayout")
+    layout.SortOrder=Enum.SortOrder.LayoutOrder
+    layout.CellSize=UDim2.new(0.5,-8,0,56)
+    layout.CellPadding=UDim2.fromOffset(16,8)
+    layout.FillDirectionMaxCells=2
+    layout.Parent=currentSection
+    return currentSection,section
+end
+local function repositionFunctions()
+    local logicalHeight=inventory.AbsoluteSize.Y/math.max(0.1,scale.Scale)
+    local y=inventory.Position.Y.Offset+logicalHeight+16
+    if math.abs(functions.Position.Y.Offset-y)>0.5 then
+        functions.Position=UDim2.fromOffset(0,y)
+    end
+end
+connections[#connections+1]=inventory:GetPropertyChangedSignal("AbsoluteSize"):Connect(repositionFunctions)
+connections[#connections+1]=inventory:GetPropertyChangedSignal("Position"):Connect(repositionFunctions)
+local function repositionInventory()
+    local height=math.max(informationBoxes[1].AbsoluteSize.Y,informationBoxes[2].AbsoluteSize.Y)
+        /math.max(0.1,scale.Scale)
+    local y=height+16
+    if math.abs(inventory.Position.Y.Offset-y)>0.5 then inventory.Position=UDim2.fromOffset(0,y) end
+end
+for _,box in ipairs(informationBoxes) do
+    connections[#connections+1]=box:GetPropertyChangedSignal("AbsoluteSize"):Connect(repositionInventory)
+end
+
+-- ============================================================================
+-- 4. HÀM TẠO CONTROL — UI và script ngoài cùng đi qua registry.
+-- Local control renderer for the original PSX panel; registry owns callbacks/state.
+local customWindow={}
 controller.tabs={}
-local function resize() end
-local pg=player:WaitForChild("PlayerGui")
-local function createSection(caption)
-    currentTabName=caption
-    currentTab=rayWindow:CreateTab({name=caption})
-    controller.tabs[caption]=currentTab
-    if caption=="FARM" then currentTab:Select() end
+controller.widgets={}
+local openMenu
+local function closeMenu()
+    if openMenu then openMenu.Visible=false;openMenu=nil end
 end
+local function slotFor(section,name)
+    local slot=group(section,name,0,0,320,56)
+    slot.LayoutOrder=#section:GetChildren()
+    return slot
+end
+local function captionFor(slot,value)
+    local label=text(slot,value,4,4,176,48,true)
+    label.TextScaled=false;label.TextSize=17;label.TextWrapped=true
+    label.TextXAlignment=Enum.TextXAlignment.Left
+    return label
+end
+local function toggleWidget(section,props)
+    local slot=slotFor(section,props.flag or props.name)
+    local caption=captionFor(slot,props.name)
+    caption.Size=UDim2.new(1,-124,0,48)
+    local toggle,label=button(slot,redTemplate,"Toggle","Off",206,8,108,40)
+    toggle.AnchorPoint=Vector2.new(1,0);toggle.Position=UDim2.new(1,-6,0,8)
+    label.TextScaled=false;label.TextSize=24
+    local widget={value=false,instance=toggle}
+    function widget:Set(value,silent)
+        self.value=value==true;label.Text=self.value and "ON"or "Off"
+        gradientFrom(self.value and greenTemplate or redTemplate,toggle)
+        if not silent then props.callback(self.value)end
+    end
+    connections[#connections+1]=toggle.Activated:Connect(function()widget:Set(not widget.value)end)
+    return widget
+end
+local function inputWidget(section,props)
+    local slot=slotFor(section,props.flag or props.name)
+    captionFor(slot,props.name)
+    local box=Instance.new("TextBox")
+    box.Name="Input";box.Size=UDim2.fromOffset(128,36);box.Position=UDim2.new(1,-134,0,10)
+    box.BackgroundColor3=Color3.fromRGB(238,240,244);box.TextColor3=Color3.fromRGB(50,52,58)
+    box.Font=Enum.Font.FredokaOne;box.TextSize=20;box.ClearTextOnFocus=false;box.Parent=slot
+    local corner=Instance.new("UICorner");corner.CornerRadius=UDim.new(0,8);corner.Parent=box
+    local widget={value=tostring(props.value),instance=box}
+    function widget:Set(value,silent)
+        self.value=tostring(value);box.Text=self.value
+        if not silent then props.callback(self.value)end
+    end
+    widget:Set(props.value,true)
+    connections[#connections+1]=box.FocusLost:Connect(function()
+        local ok=pcall(props.callback,box.Text)
+        if not ok then box.Text=widget.value end
+    end)
+    return widget
+end
+local function dropdownWidget(section,props)
+    local slot=slotFor(section,props.flag or props.name)
+    local caption=captionFor(slot,props.name)
+    caption.Size=UDim2.new(1,-160,0,48)
+    local select,label=button(slot,blueTemplate,"Select","",0,10,152,36)
+    select.Position=UDim2.new(1,-158,0,10)
+    label.TextScaled=false;label.TextSize=15;label.TextTruncate=Enum.TextTruncate.AtEnd
+    local menu=frame(panel,"Options_"..(props.flag or props.name),0,0,600,math.min(346,70+#props.options*46),false,2)
+    menu.AnchorPoint=Vector2.new(.5,.5);menu.Position=UDim2.fromScale(.5,.5);menu.Visible=false;menu.ZIndex=60
+    local title=text(menu,props.name,14,8,516,32,true);title.TextScaled=false;title.TextSize=20;title.ZIndex=62
+    local exit,exitLabel=button(menu,redTemplate,"Close","X",548,6,40,34)
+    exit.ZIndex=62;exitLabel.ZIndex=63
+    local list=Instance.new("ScrollingFrame")
+    list.Name="Options";list.BackgroundTransparency=1;list.BorderSizePixel=0
+    list.Position=UDim2.fromOffset(10,48);list.Size=UDim2.new(1,-20,1,-58)
+    list.CanvasSize=UDim2.new();list.AutomaticCanvasSize=Enum.AutomaticSize.Y
+    list.ScrollingDirection=Enum.ScrollingDirection.Y;list.ScrollBarThickness=5
+    list.ZIndex=61;list.Parent=menu
+    local layout=Instance.new("UIListLayout");layout.Padding=UDim.new(0,6)
+    layout.SortOrder=Enum.SortOrder.LayoutOrder;layout.Parent=list
+    local widget={value=props.value,instance=select,menu=menu,options=props.options}
+    function widget:Set(value,silent)
+        self.value=type(value)=="table"and table.clone(value)or value
+        label.Text=props.multiSelect and tostring(#self.value).." selected"or tostring(self.value)
+        if not silent then props.callback(self.value)end
+    end
+    widget:Set(props.value,true)
+    connections[#connections+1]=exit.Activated:Connect(closeMenu)
+    connections[#connections+1]=select.Activated:Connect(function()
+        local show=not menu.Visible;closeMenu();menu.Visible=show;if show then openMenu=menu end
+    end)
+    for index,value in ipairs(props.options)do
+        local option,optionLabel=button(list,blueTemplate,"Option"..index,value,0,0,564,40)
+        option.Size=UDim2.new(1,-8,0,40);option.LayoutOrder=index;option.ZIndex=62
+        optionLabel.ZIndex=63;optionLabel.TextScaled=false;optionLabel.TextSize=17;optionLabel.TextWrapped=true
+        connections[#connections+1]=option.Activated:Connect(function()
+            if props.multiSelect then
+                local chosen=table.clone(widget.value)
+                local at=table.find(chosen,value)
+                if at then table.remove(chosen,at)else chosen[#chosen+1]=value end
+                widget:Set(chosen)
+            else widget:Set(value)end
+            closeMenu()
+        end)
+    end
+    return widget
+end
+function customWindow:CreateTab(props)
+    local section,heading=nativeSection(props.name)
+    local tab={section=section,heading=heading}
+    function tab:Select()
+        closeMenu()
+        scroll.CanvasPosition=Vector2.new(0,math.max(0,scroll.CanvasPosition.Y+self.heading.AbsolutePosition.Y-scroll.AbsolutePosition.Y-8))
+    end
+    function tab:CreateSection(subProps)
+        self.section=nativeSection(subProps.name)
+    end
+    function tab:CreateToggle(p)return toggleWidget(self.section,p)end
+    function tab:CreateInput(p)return inputWidget(self.section,p)end
+    function tab:CreateDropdown(p)return dropdownWidget(self.section,p)end
+    function tab:CreateButton(p)
+        local slot=slotFor(self.section,p.name)
+        local action=button(slot,blueTemplate,"Action",p.name,4,8,308,40)
+        connections[#connections+1]=action.Activated:Connect(p.callback)
+        return {instance=action}
+    end
+    function tab:CreateCustom(p)
+        local slot=slotFor(self.section,p.name)
+        p.render(slot)
+        local widget={value=p.value,instance=slot}
+        function widget:Set(value)self.value=value;p.update(slot,value)end
+        return widget
+    end
+    self.tabs=self.tabs or{};self.tabs[props.name]=tab
+    return tab
+end
+function customWindow:Show()registry:Press("ShowUI")end
+function customWindow:Hide()closeMenu();registry:Press("HideUI")end
+function customWindow:Unload()stop()end
+local currentTab,currentTabName
+local function createSection(caption)
+    currentTabName=caption;currentTab=customWindow:CreateTab({name=caption})
+    controller.tabs[caption]=currentTab
+end
+
 local function bind(id,kind,caption,values,multiple,minimum,maximum)
     local c={value=features.Defaults[id],options=values,multiSelect=multiple==true}
     local labels=kind=="dropdown"and features.DropdownLabels(id)or{}
@@ -477,13 +1076,8 @@ local function createButton(id,caption)
     registered[#registered+1]=id;controller.widgets[id]=widget
 end
 features.SetHopConfigReader(function()return registry:Snapshot()end)
-controller.window=rayWindow
-controller.uiLibrary="Rayfield Gen2"
-connections[#connections+1]=gui.Destroying:Connect(function()
-    local window=rayWindow
-    rayWindow=nil
-    if window then window:Unload()end
-end)
+controller.window=customWindow
+controller.uiLibrary="Custom PSX"
 
 -- [UI-14] STARTUP CONFIG — gộp saved/launcher trước khi kích hoạt nút
 applyMode=function(mode)
@@ -612,19 +1206,19 @@ for _,row in ipairs(features.StatsRows())do
                 local glyph=Instance.new("TextLabel")
                 glyph.Size=image.Size;glyph.Position=image.Position;glyph.BackgroundTransparency=1
                 glyph.Text=data.id=="zones"and "Z"or data.id=="index"and "I"or "x3"
-                glyph.Font=Enum.Font.GothamBold;glyph.TextSize=24;glyph.TextColor3=Color3.fromRGB(154,211,255)
+                glyph.Font=Enum.Font.GothamBold;glyph.TextSize=24;glyph.TextColor3=Color3.fromRGB(55,90,125)
                 glyph.Parent=frame
             end
             local title=Instance.new("TextLabel")
             title.Size=UDim2.new(1,-74,0,22);title.Position=UDim2.fromOffset(66,9)
             title.BackgroundTransparency=1;title.TextXAlignment=Enum.TextXAlignment.Left
             title.Font=Enum.Font.GothamBold;title.TextSize=14;title.Text=data.name
-            title.TextColor3=Color3.fromRGB(225,229,240);title.Parent=frame
+            title.TextColor3=Color3.fromRGB(50,52,58);title.Parent=frame
             textLabel=Instance.new("TextLabel")
             textLabel.Size=UDim2.new(1,-74,0,22);textLabel.Position=UDim2.fromOffset(66,32)
             textLabel.BackgroundTransparency=1;textLabel.TextXAlignment=Enum.TextXAlignment.Left
             textLabel.Font=Enum.Font.Gotham;textLabel.TextSize=14;textLabel.Text=data.value
-            textLabel.TextColor3=Color3.fromRGB(154,211,255);textLabel.Parent=frame
+            textLabel.TextColor3=Color3.fromRGB(55,90,125);textLabel.Parent=frame
         end,
         update=function(_,value)if textLabel then textLabel.Text=value end end})
     statsCells[data.id]=widget
