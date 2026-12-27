@@ -75,7 +75,7 @@ return function(config,role,callbacks)
         assert(type(name)=="string"and #name>=3 and #name<=20 and name:match("^[%w_]+$"),"Invalid username in relay.avoid")
         avoid[name:lower()]=true
     end
-    local self={active=true,role=role,username=player.Name,status="Connecting",sent=0,seen={},history={},nextPresence=0,nextPoll=0,nextHop=0}
+    local self={active=true,role=role,username=player.Name,status="Connecting",sent=0,seen={},history={},completions={},nextPresence=0,nextPoll=0,nextHop=0}
     local setting="DuyDuyChestTransit_"..role
     local state
     pcall(function()
@@ -88,6 +88,8 @@ return function(config,role,callbacks)
         and type(state.savedAt)=="number"and os.time()-state.savedAt>=0 and os.time()-state.savedAt<600 then
         self.seen=state.seen or {};self.history=state.history or {}
         self.ticket=state.ticket
+        self.completions=type(state.completions)=="table"and state.completions or {}
+        for _,entry in ipairs(self.completions)do entry.nextAt=0 end
         self.settled=state.destination==game.JobId and state.settled or false
         if state.destination==game.JobId and type(state.goal)=="table"then self.goal=state.goal end
     end
@@ -108,12 +110,25 @@ return function(config,role,callbacks)
     local function presence()
         return {username=player.Name,role=role,placeId=game.PlaceId,jobId=game.JobId}
     end
+    function self:Save()
+        pcall(function()
+            tele:SetTeleportSetting(setting,http:JSONEncode({role=role,placeId=game.PlaceId,destination=game.JobId,
+                savedAt=os.time(),settled=self.settled==true,goal=self.goal,ticket=self.ticket,
+                seen=self.seen,history=self.history,completions=self.completions}))
+        end)
+    end
     function self:Heartbeat(clear)
         if os.clock()<self.nextPresence and not clear then return true end
-        self.nextPresence=os.clock()+20
+        self.nextPresence=os.clock()+(role=="camp"and 5 or 20)
         local data=presence();data.clearReservation=clear==true
         local result,err=call("/presence","POST",data)
         if not result then self.status=err;self.nextPresence=os.clock()+5 end
+        local directive=result and result.directive
+        if role=="camp"and type(directive)=="table"and directive.reason=="chest_missing"
+            and directive.jobId==game.JobId and directive.placeId==game.PlaceId
+            and type(directive.id)=="string"and self.relocateId~=directive.id then
+            self.relocateId=directive.id;self.relocate=true;self.status="Chest missing; moving camp"
+        end
         return result~=nil
     end
     function self:Collision()
@@ -128,11 +143,15 @@ return function(config,role,callbacks)
     end
     function self:Teleport(jobId,goal,settled)
         if not self.active or self.hopping or os.clock()<self.nextHop then return false end
+        if jobId==game.JobId then
+            if goal then self.goal=goal end
+            self.settled=true;self:Save();return true
+        end
         prune()
         self.history[jobId]=os.time()
         local ticket=http:GenerateGUID(false)
         local transit={role=role,ticket=ticket,placeId=game.PlaceId,destination=jobId,goal=goal,settled=settled==true,
-            savedAt=os.time(),seen=self.seen,history=self.history}
+            savedAt=os.time(),seen=self.seen,history=self.history,completions=self.completions}
         -- Capture the goal and private config in the queued launcher BEFORE teleport.
         local ok=pcall(function()
             tele:SetTeleportSetting("DuyDuyChestActiveTrip",ticket)
@@ -205,7 +224,7 @@ end]]):format(jobId,ticket,loader))
             for _,row in ipairs(data.data)do
                 if type(row.id)=="string"and type(row.playing)=="number"and type(row.maxPlayers)=="number"
                     and row.playing<row.maxPlayers and not blocked[row.id]
-                    and(role~="camp"or row.playing==0)
+                    and(role~="camp"or row.playing<=1)
                     and(not self.history[row.id]or os.time()-self.history[row.id]>120)then candidates[#candidates+1]=row end
             end
             if #candidates>0 or not data.nextPageCursor then break end
@@ -218,25 +237,29 @@ end]]):format(jobId,ticket,loader))
             if reserved then self.nextHop=0;return self:Teleport(row.id,nil,true)end
             if code~=409 then self.status=why;return false end
         end
-        self.status=role=="camp"and "Waiting for an empty server (0 players)"or "No free server outside the avoid list";return false
+        self.status=role=="camp"and "Waiting for a server with 0-1 other players"or "No free server outside the avoid list";return false
     end
     function self:NextEvent(validate)
-        if self.goal or self.hopping or os.clock()<self.nextPoll then return end
+        if self.goal or #self.completions>0 or self.hopping or os.clock()<self.nextPoll then return end
         self.nextPoll=os.clock()+math.max(1,tonumber(config.poll)or 2)
         local result,err
         if self.claiming then result={events={self.claiming}}else result,err=call("/events")end
         if not result then self.status=err;self.nextPoll=os.clock()+5;return end
         prune()
+        -- Prefer an eligible chest already in this job before considering travel.
+        for pass=1,2 do
         for _,event in ipairs(result.events or {})do
             if event.placeId==game.PlaceId and event.chest=="Gingerbread Chest"and type(event.eventId)=="string"
-                and not self.seen[event.eventId]and validate(event)then
+                and(pass==1 and event.jobId==game.JobId or pass==2 and event.jobId~=game.JobId)
+                and not event.completedAt and not self.seen[event.eventId]and validate(event)then
                 self.claiming=event
                 local claimed,why,code=call("/claim","POST",{eventId=event.eventId,consumer=player.Name})
                 if claimed then
-                    self.claiming=nil;self.goal=claimed.event;self.seen[event.eventId]=os.time();self.status="Chest target saved";return self.goal
+                    self.claiming=nil;self.goal=claimed.event;self.seen[event.eventId]=os.time();self:Save();self.status="Chest target saved";return self.goal
                 elseif code~=409 and code~=410 then self.status=why;return
                 else self.claiming=nil end
             end
+        end
         end
         self.status="Waiting for chest reports"
     end
@@ -247,8 +270,26 @@ end]]):format(jobId,ticket,loader))
         return result~=nil
     end
     function self:ClearGoal()
-        self.goal=nil
-        pcall(function()tele:SetTeleportSetting(setting,"")end)
+        self.goal=nil;self.settled=true;self:Save()
+    end
+    function self:Finish(outcome)
+        local goal=self.goal
+        if goal then
+            self.seen[goal.eventId]=os.time()
+            self.completions[#self.completions+1]={eventId=goal.eventId,consumer=player.Name,outcome=outcome,at=os.time(),nextAt=0}
+        end
+        self.claiming=nil;self:ClearGoal()
+    end
+    function self:FlushCompletions()
+        local entry=self.completions[1]
+        if not entry then return true end
+        if os.clock()<(entry.nextAt or 0)then return false end
+        if os.time()-(entry.at or 0)>600 then table.remove(self.completions,1);self:Save();return #self.completions==0 end
+        local result,err,code=call("/complete","POST",{eventId=entry.eventId,consumer=entry.consumer,outcome=entry.outcome})
+        if result or code==410 or code==409 then
+            table.remove(self.completions,1);self:Save();return #self.completions==0
+        end
+        entry.nextAt=os.clock()+5;self.status=err;return false
     end
     function self:Stop()
         self.active=false
@@ -1715,7 +1756,7 @@ end)()
         if target and target.chest=="Gingerbread Chest"then releaseTarget()end
         ginger.current=nil;ginger.stage=reason
         report("Gingerbread",nil)
-        if finished and finished.relay and relayChestFinished then relayChestFinished(reason)end
+        if finished and finished.relay and relayChestFinished then relayChestFinished(reason,finished)end
     end
     local function gingerStep(token)
         if not flags.PSXAutoGingerbreadChest and not(flags.PSXAutoHop and ginger.current and ginger.current.relay)then return false end
@@ -2632,14 +2673,22 @@ if not ok then getgenv().__DuyDuyPSXRelayBooted=nil;warn("[PSX relay] Reload fai
 end]]):format(transit.destination,http:JSONEncode(launch),http:JSONEncode(transit),url)
         end})
         local owned=relayClient
-        owned.leave=not owned.goal and not owned.settled
+        owned.leave=false
+        owned.initialPlacement=not owned.goal and not owned.settled
         runtime.relay=owned
         relayWorker=task.spawn(function()
             while active and flags.PSXAutoHop and owned.active do
                 local ok=pcall(function()
                     owned:Heartbeat()
+                    owned:FlushCompletions()
                     if not owned.goal and not owned.leave then
-                        if owned:Collision()then owned.leave=true else owned:NextEvent(validRelayGoal)end
+                        owned:NextEvent(validRelayGoal)
+                        if owned.goal then owned.initialPlacement=false
+                        elseif owned.initialPlacement and #owned.completions==0 then
+                            owned.initialPlacement=false
+                            if owned:Collision()then owned.leave=true
+                            else owned.settled=true;owned:Save()end
+                        end
                     end
                 end)
                 if not ok then owned.status="Relay retrying"end
@@ -2653,9 +2702,12 @@ end]]):format(transit.destination,http:JSONEncode(launch),http:JSONEncode(transi
         if relayWorker then pcall(task.cancel,relayWorker);relayWorker=nil end
         if ginger.current and ginger.current.relay then ginger.current=nil;task.spawn(releaseTarget)end
     end
-    relayChestFinished=function(reason)
+    relayChestFinished=function(reason,trip)
         if relayClient then
-            relayClient:ClearGoal();relayClient.leave=true;relayClient.status=reason.."; leaving server"
+            local outcome=trip and trip.mapped and reason=="Chest gone; resuming previous tasks"
+                and(trip.found and "finished"or "missing")or "abandoned"
+            relayClient:Finish(outcome);relayClient.leave=false;relayClient.initialPlacement=false
+            relayClient.status=reason.."; waiting here"
         end
     end
     relayStep=function(token)
