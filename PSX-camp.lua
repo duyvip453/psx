@@ -548,13 +548,19 @@ task.spawn(function()
 end)
 task.spawn(function()
     while active do
+        local roster=players:GetPlayers()
+        local population=#roster
+        local limit=2
+        for _,other in ipairs(roster)do
+            if other~=player and other.Name:lower()=="chaseeaglefury2015"then limit=3;break end
+        end
         local ok=pcall(function()
             watchCoins();client:Heartbeat()
             if client.settled and not arrivalChecked then
                 arrivalChecked=true
                 if client:Collision()then client.relocate=true end
             end
-            if not client.settled or #players:GetPlayers()>=3 or client.relocate then client:HopLow()end
+            if not client.settled or population>limit or client.relocate then client:HopLow()end
             if os.clock()>=nextInput then
                 nextInput=os.clock()+30
                 if not game:GetService("UserInputService"):GetFocusedTextBox()then
@@ -566,7 +572,7 @@ task.spawn(function()
             end
         end)
         if not ok then client.status="Camp retrying"end
-        label.Text=("CAMP | %s\nReports: %d | Queue: %d | Players: %d/2\nWebhook: %d | %s\n%s"):format(player.Name,client.sent,#outbox,#players:GetPlayers(),webhook.sent,webhook.status,client.status)
+        label.Text=("CAMP | %s\nReports: %d | Queue: %d | Players: %d/%d\nWebhook: %d | %s\n%s"):format(player.Name,client.sent,#outbox,population,limit,webhook.sent,webhook.status,client.status)
         task.wait(1)
     end
 end)
