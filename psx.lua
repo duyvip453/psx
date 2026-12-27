@@ -205,7 +205,7 @@ end]]):format(jobId,ticket,loader))
             for _,row in ipairs(data.data)do
                 if type(row.id)=="string"and type(row.playing)=="number"and type(row.maxPlayers)=="number"
                     and row.playing<row.maxPlayers and not blocked[row.id]
-                    and(role~="camp"or row.playing<=1)
+                    and(role~="camp"or row.playing==0)
                     and(not self.history[row.id]or os.time()-self.history[row.id]>120)then candidates[#candidates+1]=row end
             end
             if #candidates>0 or not data.nextPageCursor then break end
@@ -218,7 +218,7 @@ end]]):format(jobId,ticket,loader))
             if reserved then self.nextHop=0;return self:Teleport(row.id,nil,true)end
             if code~=409 then self.status=why;return false end
         end
-        self.status=role=="camp"and "Waiting for a server with 0-1 other players"or "No free server outside the avoid list";return false
+        self.status=role=="camp"and "Waiting for an empty server (0 players)"or "No free server outside the avoid list";return false
     end
     function self:NextEvent(validate)
         if self.goal or self.hopping or os.clock()<self.nextPoll then return end
