@@ -89,6 +89,7 @@ return function(config,role,callbacks)
     if type(state)=="table"and state.role==role and state.placeId==game.PlaceId
         and type(state.savedAt)=="number"and os.time()-state.savedAt>=0 and os.time()-state.savedAt<600 then
         self.seen=state.seen or {};self.history=state.history or {}
+        self.ticket=state.ticket
         self.settled=state.destination==game.JobId and state.settled or false
         if state.destination==game.JobId and type(state.goal)=="table"then self.goal=state.goal end
     end
@@ -131,15 +132,41 @@ return function(config,role,callbacks)
         if not self.active or self.hopping or os.clock()<self.nextHop then return false end
         prune()
         self.history[jobId]=os.time()
-        local transit={role=role,placeId=game.PlaceId,destination=jobId,goal=goal,settled=settled==true,
+        local ticket=http:GenerateGUID(false)
+        local transit={role=role,ticket=ticket,placeId=game.PlaceId,destination=jobId,goal=goal,settled=settled==true,
             savedAt=os.time(),seen=self.seen,history=self.history}
         -- Capture the goal and private config in the queued launcher BEFORE teleport.
         local ok=pcall(function()
+            tele:SetTeleportSetting("DuyDuyChestActiveTrip",ticket)
             tele:SetTeleportSetting(setting,http:JSONEncode(transit))
-            queue(callbacks.loader(transit))
+            local loader=callbacks.loader(transit)
+            queue(([[do
+local tele=game:GetService("TeleportService")
+local function current()return game.JobId==%q and tele:GetTeleportSetting("DuyDuyChestActiveTrip")==%q end
+if not current()then return end
+local deadline=os.clock()+90
+local ready=false
+repeat
+    if not current()then return end
+    local storage=game:GetService("ReplicatedStorage")
+    local module=storage:FindFirstChild("Library")
+    local player=game:GetService("Players").LocalPlayer
+    if game:IsLoaded()and module and player and player.Character then
+        local ok,L=pcall(require,module)
+        if ok and L and L.Loaded then
+            local saved,data=pcall(function()return L.Save.Get()end)
+            ready=saved and type(data)=="table"
+        end
+    end
+    if not ready then task.wait(.2)end
+until ready or os.clock()>deadline
+if not current()then return end
+if not ready then warn("[Chest relay] Game data not ready; rerun launcher");return end
+assert(loadstring(%q))()
+end]]):format(jobId,ticket,loader))
         end)
         if not ok then self.status="Cannot save/queue launcher; staying here";self.nextHop=os.clock()+10;return false end
-        self.hopping=true;self.status="Joining selected server";self.history[jobId]=os.time()
+        self.ticket=ticket;self.hopping=true;self.status="Joining selected server";self.history[jobId]=os.time()
         self.teleportAttempt=(self.teleportAttempt or 0)+1
         local attempt=self.teleportAttempt
         if self.failed then self.failed:Disconnect()end
@@ -225,6 +252,9 @@ return function(config,role,callbacks)
     end
     function self:Stop()
         self.active=false
+        if self.ticket then pcall(function()
+            if tele:GetTeleportSetting("DuyDuyChestActiveTrip")==self.ticket then tele:SetTeleportSetting("DuyDuyChestActiveTrip","")end
+        end)end
         if self.failed then self.failed:Disconnect();self.failed=nil end
     end
     return self
@@ -275,7 +305,8 @@ label.BackgroundColor3=Color3.fromRGB(240,240,240);label.TextColor3=Color3.fromR
 label.TextSize=16;label.Font=Enum.Font.Code;label.TextWrapped=true;label.Parent=white
 root.Parent=pg
 local run=game:GetService("RunService")
-local oldFps=type(getfpscap)=="function"and getfpscap()or nil
+local oldFps=tonumber(config.originalFps)or(type(getfpscap)=="function"and getfpscap()or nil)
+if oldFps and oldFps>0 then config.originalFps=oldFps end
 local renderOff=pcall(function()run:Set3dRenderingEnabled(false)end)
 if type(setfpscap)=="function"then pcall(setfpscap,10)end
 local function hideGui(gui)
