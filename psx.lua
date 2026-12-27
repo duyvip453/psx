@@ -1006,6 +1006,9 @@ return function(context)
         end
         local old=target
         target=nil
+        if runtime.farm then
+            runtime.farm.alive=false;runtime.farm.attacking=0;runtime.farm.moving=0;runtime.farm.stage="Idle"
+        end
         local ok,result=pcall(invoke,"Leave Coin",old.id,old.pets)
         if ok and type(result)=="table" then
             for uid,accepted in pairs(result) do
@@ -1192,6 +1195,71 @@ return function(context)
         target.roaming=false
         runtime.farmRoamPhase="rest"
     end
+    -- [PSX-FARM-WATCH] A sent command is not a continuing attack.
+    runtime.farm={recoveries=0,nudges=0,stage="Idle",alive=false,attacking=0}
+    local farmRetry,nextFarmRetryAt=nil,0
+    local function liveFarmCoin(model,area,chestName)
+        if not model or not model.Parent or not model:FindFirstChild("POS")then return false end
+        local hp=model:GetAttribute("Health")
+        return type(hp)=="number"and hp>0 and model:GetAttribute("Area")==area
+            and(not chestName or model:GetAttribute("Name")==chestName)
+            and not model:GetAttribute("IsFalling")and model:GetAttribute("HasLanded")==true
+    end
+    local function watchFarmTarget(model,owned)
+        local now=os.clock()
+        local hp=model:GetAttribute("Health")
+        if owned.health==nil or hp<owned.health then
+            owned.healthAt=now;owned.nudged=false
+        end
+        owned.health=hp;owned.healthAt=owned.healthAt or now
+        local states=nativePetStates()
+        local wanted=equipped(save())
+        local expected,equippedCount,assigned,attacking,moving=0,0,0,{},0
+        local equipmentChanged=false
+        for uid,on in pairs(wanted)do
+            if on then
+                equippedCount+=1
+                if owned.equippedIds and not owned.equippedIds[uid]then equipmentChanged=true end
+            end
+        end
+        for uid in pairs(owned.equippedIds or{})do if not wanted[uid]then equipmentChanged=true end end
+        for _,uid in ipairs(owned.pets)do
+            if wanted[uid]then expected+=1 end
+            local state=states[uid]
+            if wanted[uid]and workspace.__THINGS.Pets:FindFirstChild(uid)
+                and state and state.farming==true and state.target==owned.pos then
+                assigned+=1
+                if state.arrived==true then attacking[#attacking+1]=uid else moving+=1 end
+            end
+        end
+        owned.started=#attacking>0
+        runtime.farm.alive=true;runtime.farm.health=hp;runtime.farm.attacking=#attacking
+        runtime.farm.expected=expected;runtime.farm.equipped=equippedCount;runtime.farm.moving=moving
+        runtime.farm.healthAge=now-owned.healthAt
+        runtime.farm.stage=owned.started and "Attacking"or "Pets travelling"
+        if equippedCount==0 then return false,"No equipped pets"end
+        if equipmentChanged or assigned<expected then
+            owned.missingAt=owned.missingAt or now
+            if now-owned.missingAt>=2 then return false,equipmentChanged and "Equipped pets changed"or "Pet assignment interrupted"end
+        else owned.missingAt=nil end
+        if moving>0 and now-(owned.dispatchedAt or now)>=13 then return false,"Pet arrival timed out"end
+        if #attacking==0 then
+            if moving>0 or owned.missingAt and now-owned.missingAt<2 then return true end
+            return false,"No pets attacking"
+        end
+        if runtime.farm.healthAge>=8 and moving==0 then
+            if owned.nudged then return false,"Chest HP is not decreasing"end
+            -- Only re-send to pets still assigned and arrived at THIS live chest.
+            for _,uid in ipairs(attacking)do
+                if not active or not farmActive()or target~=owned then return false,"Farm paused"end
+                if not liveFarmCoin(model,owned.area,owned.chest)then return false,"Target ended"end
+                fire("Farm Coin",owned.id,uid)
+            end
+            owned.nudged=true;owned.healthAt=now
+            runtime.farm.nudges+=1;runtime.farm.stage="Reconfirming attack"
+        end
+        return true
+    end
     local function farmStep(area, token,chestName,sendFirst,modelId)
         local L=api()
         if target and (target.area~=area or target.chest~=chestName)then releaseTarget()end
@@ -1200,20 +1268,32 @@ return function(context)
         local coins=workspace.__THINGS.Coins
         if target then
             local model=coins:FindFirstChild(target.id)
-            if target.area==area and target.chest==chestName and model and (not chestName or model:GetAttribute("Name")==chestName)
-                and (model:GetAttribute("Health") or 0)>0 and (target.started or target.pending) then
-                usePotions("farm")
-                if target.started then roamWhileFarming(model,token)end
+            if liveFarmCoin(model,area,chestName)and target.pos==model.POS then
+                local healthy,reason=watchFarmTarget(model,target)
+                if healthy then
+                    if target.started then usePotions("farm");roamWhileFarming(model,token)end
+                    return
+                end
+                farmRetry={id=model.Name,area=area,chest=chestName}
+                nextFarmRetryAt=os.clock()+1.5
+                runtime.farm.recoveries+=1;runtime.farm.lastRecovery=reason
+                releaseTarget()
+                runtime.farm.stage="Recovering: "..reason
                 return
             end
             releaseTarget()
+            runtime.farm.stage="Target ended"
         end
+        if farmRetry and(farmRetry.area~=area or farmRetry.chest~=chestName
+            or not liveFarmCoin(coins:FindFirstChild(farmRetry.id),area,chestName))then farmRetry=nil end
+        if os.clock()<nextFarmRetryAt then return end
+        local preferred=modelId or farmRetry and farmRetry.id
         local best,bestKey
         for _,model in ipairs(coins:GetChildren()) do
             local hp=model:GetAttribute("Health")
             local pos=model:FindFirstChild("POS")
             if model:GetAttribute("Area")==area and type(hp)=="number" and hp>0 and pos
-                and (not modelId or model.Name==modelId)
+                and (not preferred or model.Name==preferred)
                 and (not chestName or model:GetAttribute("Name")==chestName)
                 and not model:GetAttribute("IsFalling") and model:GetAttribute("HasLanded") then
                 local key=(pos.Position-root.Position).Magnitude
@@ -1223,6 +1303,7 @@ return function(context)
             end
         end
         if not best then
+            runtime.farm.alive=false;runtime.farm.attacking=0;runtime.farm.stage="Waiting for target"
             if chestName then report("Chest","Waiting for chest respawn: "..chestName);return end
             if os.clock()>(runtime.nextMapRetry or 0) then
                 runtime.nextMapRetry=os.clock()+15
@@ -1240,6 +1321,7 @@ return function(context)
             if not point then report("Movement","No clear ground around the target; waiting.");return end
             if not moveTo(point,token) or epoch~=token then return end
         end
+        if not liveFarmCoin(best,area,chestName)then return end
         local ids={}
         for uid,on in pairs(equipped(save())) do if on then table.insert(ids,uid) end end
         if #ids==0 then report("Farm","Equip a pet first.");return end
@@ -1250,6 +1332,7 @@ return function(context)
         if sendFirst and os.clock()<(ginger.retryAt or 0)then return end
         if sendFirst then ginger.retryAt=os.clock()+1.5 end
         local function joinPets()
+            if not active or epoch~=token or not farmActive()or not liveFarmCoin(best,area,chestName)then return nil end
             if not sendFirst then return invoke("Join Coin",id,ids)end
             local ok,result=pcall(invoke,"Join Coin",id,ids)
             if ok then return result end
@@ -1268,7 +1351,7 @@ return function(context)
             ginger.stage="Retrying pet dispatch nearby"
             accepted=joinPets()
         end
-        if not active or epoch~=token or not farmActive() then
+        if not active or epoch~=token or not farmActive()or not liveFarmCoin(best,area,chestName)then
             local left={}
             if type(accepted)=="table" then for uid,on in pairs(accepted) do if on==true then table.insert(left,uid) end end end
             if #left>0 then pcall(invoke,"Leave Coin",id,left) end
@@ -1279,7 +1362,11 @@ return function(context)
         for uid,ok in pairs(accepted) do if ok==true then table.insert(joined,uid) end end
         if #joined==0 then report("Farm","The game refused this target.");return end
         if sendFirst then ginger.retryAt=nil;report("Gingerbread",nil)end
-        target={id=id,pets=joined,area=area,pos=best.POS,chest=chestName}
+        target={id=id,pets=joined,area=area,pos=best.POS,chest=chestName,
+            dispatchedAt=os.clock(),health=best:GetAttribute("Health"),healthAt=os.clock(),equippedIds={}}
+        for _,uid in ipairs(ids)do target.equippedIds[uid]=true end
+        runtime.farm.alive=true;runtime.farm.attacking=0;runtime.farm.stage="Pets travelling"
+        farmRetry=nil
         if sendFirst then
             ginger.dispatched=(ginger.dispatched or 0)+1
             ginger.lastDispatch={id=id,area=area,at=os.clock(),distance=(root.Position-best.POS.Position).Magnitude,
@@ -1304,11 +1391,13 @@ return function(context)
         local untilTime=os.clock()+12
         local arrived={}
         repeat
-            if not active or epoch~=token or target~=ownedTarget or not best.Parent or not best:FindFirstChild("POS") then break end
+            if not active or epoch~=token or target~=ownedTarget or not liveFarmCoin(best,area,chestName)then break end
             for _,uid in ipairs(joined) do
                 local pet=workspace.__THINGS.Pets:FindFirstChild(uid)
                 if pet and not arrived[uid] then
-                    if states[uid] and states[uid].arrived==true then
+                    if active and epoch==token and target==ownedTarget and liveFarmCoin(best,area,chestName)
+                        and states[uid]and states[uid].farming==true and states[uid].target==best.POS
+                        and states[uid].arrived==true and equipped(save())[uid]then
                         fire("Farm Coin",id,uid)
                         if sendFirst then ginger.attacks=(ginger.attacks or 0)+1;ginger.lastAttackTarget=id end
                         arrived[uid]=true
@@ -1323,7 +1412,7 @@ return function(context)
         until not active or epoch~=token or not best.Parent or os.clock()>=untilTime
         if target==ownedTarget then
             target.started=next(arrived)~=nil;target.pending=false
-            if not active or epoch~=token then releaseTarget()end
+            if not active or epoch~=token or not liveFarmCoin(best,area,chestName)then releaseTarget()end
         end
         report("Farm",nil)
         end
@@ -2298,7 +2387,7 @@ end]]):format(tostring(game.PlaceId),json,url))
         return hopServer(order,true)
     end
     function runtime.Status()
-        return {target=target and target.id,targetStarted=target and target.started==true,area=runtime.area,errors=runtime.errors,flags=flags,options=options,hatches=session.hatches,quota=options.PSXEggQuota,completed=runtime.area and (session.hatches[runtime.area] or 0) or 0,pendingHatch=pendingHatch~=nil,pendingDelete=pendingDelete~=nil,pendingArea=pendingArea and pendingArea.name,index=runtime.index,gingerbread=ginger}
+        return {target=target and target.id,targetStarted=target and target.started==true,farm=runtime.farm,area=runtime.area,errors=runtime.errors,flags=flags,options=options,hatches=session.hatches,quota=options.PSXEggQuota,completed=runtime.area and (session.hatches[runtime.area] or 0) or 0,pendingHatch=pendingHatch~=nil,pendingDelete=pendingDelete~=nil,pendingArea=pendingArea and pendingArea.name,index=runtime.index,gingerbread=ginger}
     end
     -- ==================== PSX READ-ONLY UI DATA ====================
     function features.StatsSnapshot()
