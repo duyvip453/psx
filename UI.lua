@@ -18,9 +18,13 @@ local state = ...
 local DEFAULT_MODE = "kaitun"
 local scriptStartedAt = os.clock()
 local env = getgenv()
+if env.DuyDuyPSXCamp and env.DuyDuyPSXCamp.Stop then env.DuyDuyPSXCamp.Stop()end
 local launchConfig = env.DuyDuyPSXConfig
 env.DuyDuyPSXConfig = nil
 if type(launchConfig)~="table" then launchConfig = {} end
+-- Private relay credentials stay in memory/queued launcher, outside UI config files.
+if type(launchConfig.relay)=="table"then env.DuyDuyPSXRelayPrivate=launchConfig.relay
+elseif type(env.DuyDuyPSXRelayPrivate)=="table"then launchConfig.relay=env.DuyDuyPSXRelayPrivate end
 local requestedMode=launchConfig.mode or (launchConfig.controls and launchConfig.controls.PSXMode) or DEFAULT_MODE
 if type(requestedMode)=="table"then requestedMode=requestedMode[1]end
 local playMode=tostring(requestedMode):lower()
@@ -325,6 +329,10 @@ local applyMode
 features.PSXMode={duy=function(value)if applyMode then applyMode(value:lower()) end end}
 -- [UI-04] RUNTIME — thay bản cũ, auto-save, API và dọn UI/worker khi đóng
 local savedControls = loadConfig()
+-- A saved toggle alone cannot recreate a private password after a fresh join.
+if not(launchConfig.relay and type(launchConfig.relay.key)=="string"and #launchConfig.relay.key>0)then
+    savedControls.PSXAutoHop=false
+end
 local registry = createRegistry(nil)
 -- Mode chỉ điều khiển từ launcher/API; vẫn qua registry để giữ launcher cũ.
 do
@@ -1088,6 +1096,7 @@ applyMode=function(mode)
     for id in pairs(workerFlags) do registry:Set(id,false) end
     registry:Set("PSXAutoFarmChest",false)
     registry:Set("PSXAutoGingerbreadChest",false)
+    registry:Set("PSXAutoHop",false)
     registry:Set("PSXAutoIndex",false)
     registry:Set("PSXAutoHatchSelected",false)
     playMode=mode
@@ -1107,7 +1116,7 @@ local function finish()
     for _,entry in ipairs(registry:List()) do
         known[entry.id] = entry.type
         local value = savedControls[entry.id]
-        local modeWorker=workerFlags[entry.id]or entry.id=="PSXAutoFarmChest"or entry.id=="PSXAutoIndex"or entry.id=="PSXAutoGingerbreadChest"or entry.id=="PSXAutoHatchSelected"
+        local modeWorker=workerFlags[entry.id]or entry.id=="PSXAutoHop"or entry.id=="PSXAutoFarmChest"or entry.id=="PSXAutoIndex"or entry.id=="PSXAutoGingerbreadChest"or entry.id=="PSXAutoHatchSelected"
         if entry.type~="button" and value~=nil and (not modeWorker or savedMode==playMode) then
             if entry.type~="toggle" or type(value)=="boolean" then merged[entry.id]=value end
         end
@@ -1187,6 +1196,7 @@ createToggle("PSXAutoUpgrades","Auto Upgrades")
 createToggle("PSXFastPetMovement","Fast pet movement")
 createToggle("PSXAutoCollectOrbs","Auto Collect Orbs")
 currentTab:CreateSection({name="Servers"})
+createToggle("PSXAutoHop","Auto Hop Chest")
 createButton("PSXHopLow","Hop to lowest population")
 createButton("PSXHopHigh","Hop to highest population")
 

@@ -3,7 +3,7 @@ return function(context)
     context = context or {}
     local features = {}
     local active = true
-    local flags = {PSXFarm=false, PSXAutoFarmChest=false, PSXAutoGingerbreadChest=false, PSXAutoIndex=false, PSXAutoOpenZone=false, PSXAutoHatch=false,PSXAutoHatchSelected=false, PSXAutoDelete=false,PSXAutoUpgrades=false}
+    local flags = {PSXAutoHop=false,PSXFarm=false, PSXAutoFarmChest=false, PSXAutoGingerbreadChest=false, PSXAutoIndex=false, PSXAutoOpenZone=false, PSXAutoHatch=false,PSXAutoHatchSelected=false, PSXAutoDelete=false,PSXAutoUpgrades=false}
     local chestChoices={
         ["Magma Chest"]={area="Volcano",coin="Volcano Magma Chest"},
         ["Enchanted Chest"]={area="Ancient Island",coin="Ancient Island Enchanted Chest"},
@@ -13,13 +13,15 @@ return function(context)
     local ginger:any={queue={},seen={},stage="Off"}
     local gingerConnections={}
     local hopConnections={}
+    local relayStep,stopRelay,relayChestFinished
     local function farmActive()return flags.PSXFarm or flags.PSXAutoFarmChest
-        or flags.PSXAutoGingerbreadChest and ginger.current~=nil end
+        or(flags.PSXAutoGingerbreadChest or flags.PSXAutoHop)and ginger.current~=nil end
     local function hatchActive()return flags.PSXAutoHatch or flags.PSXAutoHatchSelected end
     local upgradeIDs={"Pet Strength","Pet Walkspeed","Player Walkspeed","More Diamonds","Pet Storage","Orb Pickup Distance"}
     local options = {PSXFarmTeleport=true, PSXFarmTarget="Nearest", PSXEggType="Egg 2", PSXEggQuota=15, PSXDeleteCount=3,PSXChestSelection="Magma Chest",
         PSXFarmZone="Highest unlocked",PSXHatchEgg="Per-zone egg"}
     features.Defaults = {
+        PSXAutoHop=false,
         PSXAutoUpgrades=false,PSXUpgradeList=table.clone(upgradeIDs),
         PSXFarm=false, PSXAutoOpenZone=false, PSXAutoHatch=false, PSXAutoDelete=false,
         PSXFarmTeleport=true, PSXFarmTarget="Nearest", PSXEggType="Egg 2",
@@ -51,6 +53,183 @@ return function(context)
     local runtime: any = {jobId=game.JobId, session=session, flags=flags, options=options, errors={}}
     environment.DuyDuyPSXRuntime = runtime
     runtime.gingerbread=ginger
+
+    -- BEGIN SHARED CHEST RELAY CLIENT
+    local createChestRelay=(function()
+-- Shared client; embedded into psx.lua and PSX-camp.lua by build_chest_clients.py.
+return function(config,role,callbacks)
+    config=config or {};callbacks=callbacks or {}
+    local http=game:GetService("HttpService")
+    local players=game:GetService("Players")
+    local player=players.LocalPlayer
+    local tele=game:GetService("TeleportService")
+    local requestFn=request or http_request or getgenv().http and getgenv().http.request or syn and syn.request
+    local queue=queue_on_teleport or queue_on_tp or queueonteleport or queueontp
+    assert(type(requestFn)=="function","Relay needs executor HTTP request")
+    assert(type(queue)=="function","Relay needs queue_on_teleport to resume after hopping")
+    assert(type(config.key)=="string"and #config.key>0 and config.key~="YOUR_RELAY_KEY","Set relay.key in the launcher")
+    local url=(config.url or "https://duy-chest-relay.duyvip453.workers.dev"):gsub("/+$","")
+    assert(url:match("^https://[^/]+$"),"Relay URL must be an HTTPS origin")
+    local avoid={}
+    for _,name in ipairs(config.avoid or {})do
+        assert(type(name)=="string"and #name>=3 and #name<=20 and name:match("^[%w_]+$"),"Invalid username in relay.avoid")
+        avoid[name:lower()]=true
+    end
+    local self={active=true,role=role,username=player.Name,status="Connecting",sent=0,seen={},history={},nextPresence=0,nextPoll=0,nextHop=0}
+    local setting="DuyDuyChestTransit_"..role
+    local state
+    pcall(function()
+        local raw=tele:GetTeleportSetting(setting)
+        if type(raw)=="string"then state=http:JSONDecode(raw)end
+    end)
+    state=getgenv().DuyDuyChestTransit or state
+    getgenv().DuyDuyChestTransit=nil
+    if type(state)=="table"and state.role==role and state.placeId==game.PlaceId
+        and type(state.savedAt)=="number"and os.time()-state.savedAt>=0 and os.time()-state.savedAt<600 then
+        self.seen=state.seen or {};self.history=state.history or {}
+        self.settled=state.destination==game.JobId and state.settled or false
+        if state.destination==game.JobId and type(state.goal)=="table"then self.goal=state.goal end
+    end
+    local function call(path,method,data)
+        if not self.active then return nil,"Stopped"end
+        local options={Url=url..path,Method=method or "GET",Headers={Authorization="Bearer "..config.key,["Content-Type"]="application/json"}}
+        if data then options.Body=http:JSONEncode(data)end
+        local ok,res=pcall(requestFn,options)
+        if not self.active then return nil,"Stopped"end
+        if not ok or type(res)~="table"then return nil,"Relay connection failed"end
+        local code=tonumber(res.StatusCode or res.Status)
+        local decoded
+        pcall(function()decoded=http:JSONDecode(res.Body or res.body or "")end)
+        if not code or code<200 or code>=300 then return nil,"Relay HTTP "..tostring(code or "unknown"),code end
+        return decoded or {},nil,code
+    end
+    function self:Call(...)return call(...)end
+    local function presence()
+        return {username=player.Name,role=role,placeId=game.PlaceId,jobId=game.JobId}
+    end
+    function self:Heartbeat(clear)
+        if os.clock()<self.nextPresence and not clear then return true end
+        self.nextPresence=os.clock()+20
+        local data=presence();data.clearReservation=clear==true
+        local result,err=call("/presence","POST",data)
+        if not result then self.status=err;self.nextPresence=os.clock()+5 end
+        return result~=nil
+    end
+    function self:Collision()
+        for _,other in ipairs(players:GetPlayers())do
+            if other~=player and avoid[other.Name:lower()]then return other.Name end
+        end
+    end
+    local function prune()
+        local now=os.time()
+        for id,at in pairs(self.seen)do if type(at)~="number"or now-at>600 then self.seen[id]=nil end end
+        for id,at in pairs(self.history)do if type(at)~="number"or now-at>600 then self.history[id]=nil end end
+    end
+    function self:Teleport(jobId,goal,settled)
+        if not self.active or self.hopping or os.clock()<self.nextHop then return false end
+        prune()
+        self.history[jobId]=os.time()
+        local transit={role=role,placeId=game.PlaceId,destination=jobId,goal=goal,settled=settled==true,
+            savedAt=os.time(),seen=self.seen,history=self.history}
+        -- Capture the goal and private config in the queued launcher BEFORE teleport.
+        local ok=pcall(function()
+            tele:SetTeleportSetting(setting,http:JSONEncode(transit))
+            queue(callbacks.loader(transit))
+        end)
+        if not ok then self.status="Cannot save/queue launcher; staying here";self.nextHop=os.clock()+10;return false end
+        self.hopping=true;self.status="Joining selected server";self.history[jobId]=os.time()
+        self.teleportAttempt=(self.teleportAttempt or 0)+1
+        local attempt=self.teleportAttempt
+        if self.failed then self.failed:Disconnect()end
+        local function failed()
+            if self.teleportAttempt~=attempt or not self.active then return end
+            self.hopping=false;self.nextHop=os.clock()+8;self.status="Teleport failed; retrying"
+            if self.failed then self.failed:Disconnect();self.failed=nil end
+            self:Heartbeat(true)
+        end
+        self.failed=tele.TeleportInitFailed:Connect(function(who,_,_,placeId)
+            if self.active and who==player and placeId==game.PlaceId then failed()end
+        end)
+        local sent=pcall(tele.TeleportToPlaceInstance,tele,game.PlaceId,jobId,player)
+        if not sent then failed();return false end
+        task.delay(35,function()if self.active and self.hopping and self.teleportAttempt==attempt then failed()end end)
+        return true
+    end
+    function self:HopLow()
+        if not self.active or self.hopping or os.clock()<self.nextHop then return false end
+        self.nextHop=os.clock()+8
+        local rows,err=call("/presence")
+        if not rows then self.status=err;return false end
+        local blocked={[game.JobId]=true}
+        for _,m in ipairs(rows.members or {})do
+            if m.placeId==game.PlaceId and m.username:lower()~=player.Name:lower()and avoid[m.username:lower()]then
+                blocked[m.jobId]=true;if m.reservedJobId then blocked[m.reservedJobId]=true end
+            end
+        end
+        prune()
+        local candidates={};local cursor
+        for _=1,3 do
+            local apiUrl=("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100&excludeFullGames=true"):format(game.PlaceId)
+            if cursor then apiUrl..="&cursor="..http:UrlEncode(cursor)end
+            local ok,data=pcall(function()return http:JSONDecode(game:HttpGet(apiUrl))end)
+            if not ok or type(data)~="table"or type(data.data)~="table"then self.status="Public server list unavailable";return false end
+            for _,row in ipairs(data.data)do
+                if type(row.id)=="string"and type(row.playing)=="number"and type(row.maxPlayers)=="number"
+                    and row.playing<row.maxPlayers and not blocked[row.id]
+                    and(role~="camp"or row.playing<=1)
+                    and(not self.history[row.id]or os.time()-self.history[row.id]>120)then candidates[#candidates+1]=row end
+            end
+            if #candidates>0 or not data.nextPageCursor then break end
+            cursor=data.nextPageCursor
+        end
+        table.sort(candidates,function(a,b)if a.playing==b.playing then return a.id<b.id end;return a.playing<b.playing end)
+        for _,row in ipairs(candidates)do
+            local data=presence();data.destination=row.id;data.avoid=config.avoid or {}
+            local reserved,why,code=call("/reserve","POST",data)
+            if reserved then self.nextHop=0;return self:Teleport(row.id,nil,true)end
+            if code~=409 then self.status=why;return false end
+        end
+        self.status=role=="camp"and "Waiting for a server with 0-1 other players"or "No free server outside the avoid list";return false
+    end
+    function self:NextEvent(validate)
+        if self.goal or self.hopping or os.clock()<self.nextPoll then return end
+        self.nextPoll=os.clock()+math.max(1,tonumber(config.poll)or 2)
+        local result,err
+        if self.claiming then result={events={self.claiming}}else result,err=call("/events")end
+        if not result then self.status=err;self.nextPoll=os.clock()+5;return end
+        prune()
+        for _,event in ipairs(result.events or {})do
+            if event.placeId==game.PlaceId and event.chest=="Gingerbread Chest"and type(event.eventId)=="string"
+                and not self.seen[event.eventId]and validate(event)then
+                self.claiming=event
+                local claimed,why,code=call("/claim","POST",{eventId=event.eventId,consumer=player.Name})
+                if claimed then
+                    self.claiming=nil;self.goal=claimed.event;self.seen[event.eventId]=os.time();self.status="Chest target saved";return self.goal
+                elseif code~=409 and code~=410 then self.status=why;return
+                else self.claiming=nil end
+            end
+        end
+        self.status="Waiting for chest reports"
+    end
+    function self:Publish(event)
+        local result,err=call("/publish","POST",event)
+        if result then if not result.duplicate then self.sent+=1 end;self.status="Chest reported: "..event.zone
+        else self.status=err end
+        return result~=nil
+    end
+    function self:ClearGoal()
+        self.goal=nil
+        pcall(function()tele:SetTeleportSetting(setting,"")end)
+    end
+    function self:Stop()
+        self.active=false
+        if self.failed then self.failed:Disconnect();self.failed=nil end
+    end
+    return self
+end
+
+end)()
+    -- END SHARED CHEST RELAY CLIENT
 
     -- ==================== PSX DATA / REQUESTS ====================
     local function api()
@@ -1500,12 +1679,14 @@ return function(context)
         if not ginger.current and #ginger.queue==0 then ginger.stage="Waiting for a live spawn"end
     end
     local function finishGinger(reason)
+        local finished=ginger.current
         if target and target.chest=="Gingerbread Chest"then releaseTarget()end
         ginger.current=nil;ginger.stage=reason
         report("Gingerbread",nil)
+        if finished and finished.relay and relayChestFinished then relayChestFinished(reason)end
     end
     local function gingerStep(token)
-        if not flags.PSXAutoGingerbreadChest then return false end
+        if not flags.PSXAutoGingerbreadChest and not(flags.PSXAutoHop and ginger.current and ginger.current.relay)then return false end
         if not ginger.current then
             while #ginger.queue>0 do
                 local candidate=table.remove(ginger.queue,1)
@@ -2258,6 +2439,7 @@ return function(context)
         if not save() or not L.WorldCmds.CanDoAction() then return end
         if pendingHatch and verifyHatch() then return end
         if pendingDelete then return end
+        if flags.PSXAutoHop and relayStep and relayStep(epoch)then return end
         if gingerStep(epoch)then return end
         if flags.PSXAutoIndex or indexState.pendingConvert then
             if indexStep(epoch)then return end
@@ -2309,7 +2491,7 @@ return function(context)
         if worker then return end
         worker=task.spawn(function()
             while active do
-                if farmActive() or flags.PSXAutoGingerbreadChest or flags.PSXAutoIndex or indexState.pendingConvert or flags.PSXAutoOpenZone or hatchActive()or flags.PSXAutoDelete or flags.PSXAutoUpgrades or pendingHatch or pendingDelete or pendingArea then
+                if flags.PSXAutoHop or farmActive() or flags.PSXAutoGingerbreadChest or flags.PSXAutoIndex or indexState.pendingConvert or flags.PSXAutoOpenZone or hatchActive()or flags.PSXAutoDelete or flags.PSXAutoUpgrades or pendingHatch or pendingDelete or pendingArea then
                     local ok,problem=pcall(step)
                     report("Worker",not ok and tostring(problem) or nil)
                 end
@@ -2322,6 +2504,7 @@ return function(context)
     function features.Stop()
         active=false
         epoch+=1
+        if stopRelay then stopRelay()end
         disconnectGinger();table.clear(ginger.queue);ginger.current=nil;ginger.stage="Off"
         for _,connection in ipairs(hopConnections)do connection:Disconnect()end
         table.clear(hopConnections)
@@ -2337,6 +2520,7 @@ return function(context)
     local hopConfigReader
     function features.SetHopConfigReader(reader)hopConfigReader=reader end
     local function hopServer(order,preview)
+        if flags.PSXAutoHop then return false,"Turn off Auto Hop before a manual server hop"end
         if runtime.hopping then return false,"A server hop is already pending"end
         runtime.hopping=true
         local http=game:GetService("HttpService")
@@ -2361,7 +2545,7 @@ return function(context)
         if context.previewHop or preview then runtime.hopping=false;return best end
         local queue=queue_on_teleport or queue_on_tp or queueonteleport or queueontp
         if type(queue)=="function"and hopConfigReader then
-            local json=http:JSONEncode({mode=context.launchConfig and context.launchConfig.mode or "normal",controls=hopConfigReader()})
+            local json=http:JSONEncode({mode=context.launchConfig and context.launchConfig.mode or "normal",controls=hopConfigReader(),relay=context.launchConfig and context.launchConfig.relay})
             local url=(context.rawBase or "https://raw.githubusercontent.com/duyvip453/psx/main/").."UI.lua?t="..tostring(os.time())
             queue(([[if game.PlaceId==%s and not getgenv().__DuyDuyPSXHopLoaded then
 getgenv().__DuyDuyPSXHopLoaded=true
@@ -2386,6 +2570,97 @@ end]]):format(tostring(game.PlaceId),json,url))
         assert(order=="Asc"or order=="Desc","Server order must be Asc or Desc")
         return hopServer(order,true)
     end
+    -- [PSX-RELAY-HOP] One saved target across server changes; idle server avoidance
+    -- never blocks the reporting scout's server during an actual chest trip.
+    local relayClient,relayWorker
+    local function validRelayGoal(event)
+        local L=api();local dir=type(event.zone)=="string"and L.Directory.Areas[event.zone]
+        return dir and event.world==dir.world and L.RebornLock.AreaOpen(event.zone)
+            and L.WorldCmds.HasArea(event.zone)and L.WorldCmds.HasAccess(dir.world)
+            and type(event.jobId)=="string"and event.jobId:match("^[%x%-]+$")and #event.jobId==36
+    end
+    local function ensureRelay()
+        if relayClient then return relayClient end
+        local config=context.launchConfig and context.launchConfig.relay or {}
+        relayClient=createChestRelay(config,"hop",{loader=function(transit)
+            local http=game:GetService("HttpService")
+            local launch={mode=context.launchConfig and context.launchConfig.mode or "normal",
+                controls=hopConfigReader and hopConfigReader()or {},relay=config}
+            launch.controls.PSXAutoHop=true
+            if type(context.relayLoader)=="function"then return context.relayLoader(transit,launch)end
+            local url=(context.rawBase or "https://raw.githubusercontent.com/duyvip453/psx/main/").."UI.lua?t="..os.time()
+            return ([[if game.JobId==%q and not getgenv().__DuyDuyPSXRelayBooted then
+getgenv().__DuyDuyPSXRelayBooted=true
+local ok=pcall(function()
+getgenv().DuyDuyPSXConfig=game:GetService("HttpService"):JSONDecode(%q)
+getgenv().DuyDuyChestTransit=game:GetService("HttpService"):JSONDecode(%q)
+assert(loadstring(game:HttpGet(%q)))()
+end)
+if not ok then getgenv().__DuyDuyPSXRelayBooted=nil;warn("[PSX relay] Reload failed; rerun launcher")end
+end]]):format(transit.destination,http:JSONEncode(launch),http:JSONEncode(transit),url)
+        end})
+        local owned=relayClient
+        owned.leave=not owned.goal and not owned.settled
+        runtime.relay=owned
+        relayWorker=task.spawn(function()
+            while active and flags.PSXAutoHop and owned.active do
+                local ok=pcall(function()
+                    owned:Heartbeat()
+                    if not owned.goal and not owned.leave then
+                        if owned:Collision()then owned.leave=true else owned:NextEvent(validRelayGoal)end
+                    end
+                end)
+                if not ok then owned.status="Relay retrying"end
+                task.wait(.2)
+            end
+        end)
+        return owned
+    end
+    stopRelay=function()
+        if relayClient then relayClient:ClearGoal();relayClient:Stop();relayClient=nil end
+        if relayWorker then pcall(task.cancel,relayWorker);relayWorker=nil end
+        if ginger.current and ginger.current.relay then ginger.current=nil;task.spawn(releaseTarget)end
+    end
+    relayChestFinished=function(reason)
+        if relayClient then
+            relayClient:ClearGoal();relayClient.leave=true;relayClient.status=reason.."; leaving server"
+        end
+    end
+    relayStep=function(token)
+        local client=ensureRelay()
+        if client.hopping then return true end
+        if client.leave then
+            if target then releaseTarget()end
+            client:HopLow();return true
+        end
+        local goal=client.goal
+        if not goal then return true end
+        if not validRelayGoal(goal)then relayChestFinished("Target zone unavailable");return true end
+        if goal.jobId~=game.JobId then
+            if type(goal.expiresAt)=="number"and DateTime.now().UnixTimestampMillis>goal.expiresAt+30000 then
+                relayChestFinished("Target report expired");return true
+            end
+            if target then releaseTarget()end
+            client:Teleport(goal.jobId,goal);return true
+        end
+        if not ginger.current or not ginger.current.relay then
+            releaseTarget();table.clear(ginger.queue)
+            ginger.current={area=goal.zone,world=goal.world,received=os.clock(),relay=true}
+        end
+        gingerStep(token)
+        return true
+    end
+    features.PSXAutoHop={duy=function(on)
+        flags.PSXAutoHop=on==true;epoch+=1
+        if not on then stopRelay()
+        else
+            -- Fail visibly before taking movement ownership if setup is incomplete.
+            local ok,err=pcall(ensureRelay)
+            if not ok then flags.PSXAutoHop=false;error(err,0)end
+            task.spawn(releaseTarget)
+        end
+        start()
+    end}
     function runtime.Status()
         return {target=target and target.id,targetStarted=target and target.started==true,farm=runtime.farm,area=runtime.area,errors=runtime.errors,flags=flags,options=options,hatches=session.hatches,quota=options.PSXEggQuota,completed=runtime.area and (session.hatches[runtime.area] or 0) or 0,pendingHatch=pendingHatch~=nil,pendingDelete=pendingDelete~=nil,pendingArea=pendingArea and pendingArea.name,index=runtime.index,gingerbread=ginger}
     end
