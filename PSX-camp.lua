@@ -1,3 +1,91 @@
+local createCampEntryRedirect=(function()
+-- Run before PSX-only modules, effects or relay workers are initialized.
+return function(config,state)
+    local env=getgenv()
+    local target=85920622393590
+    local previous=env.DuyDuyCampEntry
+    if previous and previous.Stop then previous.Stop()end
+    local tele=game:GetService("TeleportService")
+    local http=game:GetService("HttpService")
+    local players=game:GetService("Players")
+    local queue=queue_on_teleport or queue_on_tp or queueonteleport or queueontp
+    assert(type(queue)=="function","Camp needs queue_on_teleport to enter PSX automatically")
+    local ticket=http:GenerateGUID(false)
+    local raw=config.scriptUrl or "https://raw.githubusercontent.com/duyvip453/psx/main/PSX-camp.lua"
+    local source=([[
+do
+local env=getgenv()
+local tele=game:GetService("TeleportService")
+local function current()return game.PlaceId==%s and tele:GetTeleportSetting("DuyDuyChestActiveTrip")==%q end
+if not current()or env.__DuyDuyCampEntryBooted==%q then return end
+env.__DuyDuyCampEntryBooted=%q
+local deadline=os.clock()+90
+local ready=false
+repeat
+    if not current()then return end
+    local player=game:GetService("Players").LocalPlayer
+    ready=game:IsLoaded()and player and player.Character
+        and game:GetService("Workspace"):FindFirstChild("__MAP")~=nil
+        and game:GetService("ReplicatedStorage"):FindFirstChild("Library")~=nil
+    if not ready then task.wait(.2)end
+until ready or os.clock()>deadline
+if not current()then return end
+if not ready then
+    env.__DuyDuyCampEntryBooted=nil
+    warn("[Camp] PSX is still loading; rerun launcher")
+    return
+end
+local ok=pcall(function()
+    env.DuyDuyCampConfig=game:GetService("HttpService"):JSONDecode(%q)
+    assert(loadstring(game:HttpGet(%q)))()
+end)
+if not ok then
+    env.__DuyDuyCampEntryBooted=nil
+    warn("[Camp] Cannot resume after entering PSX; rerun launcher")
+elseif tele:GetTeleportSetting("DuyDuyChestActiveTrip")==%q then
+    tele:SetTeleportSetting("DuyDuyChestActiveTrip","")
+end
+end
+]]):format(tostring(target),ticket,ticket,ticket,http:JSONEncode(config),raw.."?t="..os.time(),ticket)
+    tele:SetTeleportSetting("DuyDuyChestActiveTrip",ticket)
+    local queued=pcall(queue,source)
+    if not queued then
+        if tele:GetTeleportSetting("DuyDuyChestActiveTrip")==ticket then tele:SetTeleportSetting("DuyDuyChestActiveTrip","")end
+        error("Camp cannot queue its launcher; staying in this server",0)
+    end
+    local connections={}
+    local active=true
+    local nextAttempt=0
+    local entry={Redirecting=true,attempts=0,status="Entering PSX"}
+    function entry.Stop()
+        if not active then return end
+        active=false
+        for _,c in ipairs(connections)do c:Disconnect()end
+        table.clear(connections)
+        if tele:GetTeleportSetting("DuyDuyChestActiveTrip")==ticket then tele:SetTeleportSetting("DuyDuyChestActiveTrip","")end
+    end
+    env.DuyDuyCampEntry=entry
+    if state and state.onCleanup then state.onCleanup(entry.Stop)end
+    connections[#connections+1]=tele.TeleportInitFailed:Connect(function(who,_,_,placeId)
+        if active and who==players.LocalPlayer and placeId==target then
+            nextAttempt=os.clock()+10;entry.status="PSX teleport failed; retrying"
+        end
+    end)
+    connections[#connections+1]=game:GetService("RunService").Heartbeat:Connect(function()
+        if not active or game.PlaceId==target or os.clock()<nextAttempt then return end
+        if entry.attempts>=3 then
+            entry.status="Cannot enter PSX; rerun launcher";entry.Stop();warn("[Camp] "..entry.status);return
+        end
+        local player=players.LocalPlayer
+        if not player then return end
+        entry.attempts+=1;nextAttempt=os.clock()+30
+        local ok=pcall(tele.Teleport,tele,target,player)
+        if not ok then nextAttempt=os.clock()+10;entry.status="PSX teleport failed; retrying"end
+    end)
+    return entry
+end
+
+end)()
 local createCampWebhook=(function()
 -- Private URL stays in launcher memory/teleport config, never in diagnostics.
 return function(url,http,requestFn,username)
@@ -269,7 +357,8 @@ local env=getgenv()
 local config=env.DuyDuyCampConfig or {}
 env.DuyDuyCampConfig=nil
 if not game:IsLoaded()then game.Loaded:Wait()end
-assert(game.PlaceId==85920622393590,"Enter PSX before running Camp")
+if game.PlaceId~=85920622393590 then return createCampEntryRedirect(config,state)end
+if env.DuyDuyCampEntry and env.DuyDuyCampEntry.Stop then env.DuyDuyCampEntry.Stop()end
 if env.DuyDuyPSXCamp and env.DuyDuyPSXCamp.Stop then env.DuyDuyPSXCamp.Stop()end
 if env.DuyDuyPSXController and env.DuyDuyPSXController.Stop then env.DuyDuyPSXController.Stop()end
 local http=game:GetService("HttpService")
