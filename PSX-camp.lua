@@ -165,7 +165,7 @@ return function(config,role,callbacks)
         assert(type(name)=="string"and #name>=3 and #name<=20 and name:match("^[%w_]+$"),"Invalid username in relay.avoid")
         avoid[name:lower()]=true
     end
-    local self={active=true,role=role,username=player.Name,status="Connecting",sent=0,seen={},history={},completions={},dynamicAvoid={},avoidVersion=-1,nextPresence=0,nextPoll=0,nextHop=0}
+    local self={active=true,role=role,username=player.Name,status="Connecting",sent=0,seen={},done={},history={},completions={},dynamicAvoid={},avoidVersion=-1,nextPresence=0,nextPoll=0,nextHop=0}
     local setting="DuyDuyChestTransit_"..role
     local state
     pcall(function()
@@ -177,6 +177,7 @@ return function(config,role,callbacks)
     if type(state)=="table"and state.role==role and state.placeId==game.PlaceId
         and type(state.savedAt)=="number"and os.time()-state.savedAt>=0 and os.time()-state.savedAt<600 then
         self.seen=state.seen or {};self.history=state.history or {}
+        self.done=state.done or {}
         self.ticket=state.ticket
         self.completions=type(state.completions)=="table"and state.completions or {}
         for _,entry in ipairs(self.completions)do entry.nextAt=0 end
@@ -205,7 +206,7 @@ return function(config,role,callbacks)
         pcall(function()
             tele:SetTeleportSetting(setting,http:JSONEncode({role=role,placeId=game.PlaceId,destination=game.JobId,
                 savedAt=os.time(),settled=self.settled==true,goal=self.goal,ticket=self.ticket,
-                seen=self.seen,history=self.history,completions=self.completions}))
+                seen=self.seen,done=self.done,history=self.history,completions=self.completions}))
         end)
     end
     function self:Heartbeat(clear)
@@ -214,6 +215,7 @@ return function(config,role,callbacks)
         local data=presence();data.clearReservation=clear==true
         local result,err=call("/presence","POST",data)
         if not result then self.status=err;self.nextPresence=os.clock()+5 end
+        if result and role=="hop"then self:Save()end
         if role=="camp"and result and type(result.avoidPlayers)=="table"then
             self.dynamicAvoid={}
             for _,name in ipairs(result.avoidPlayers)do
@@ -242,6 +244,7 @@ return function(config,role,callbacks)
     local function prune()
         local now=os.time()
         for id,at in pairs(self.seen)do if type(at)~="number"or now-at>600 then self.seen[id]=nil end end
+        for id,at in pairs(self.done)do if type(at)~="number"or now-at>3600 then self.done[id]=nil end end
         for id,at in pairs(self.history)do if type(at)~="number"or now-at>600 then self.history[id]=nil end end
     end
     function self:Teleport(jobId,goal,settled)
@@ -254,7 +257,7 @@ return function(config,role,callbacks)
         self.history[jobId]=os.time()
         local ticket=http:GenerateGUID(false)
         local transit={role=role,ticket=ticket,placeId=game.PlaceId,destination=jobId,goal=goal,settled=settled==true,
-            savedAt=os.time(),seen=self.seen,history=self.history,completions=self.completions}
+            savedAt=os.time(),seen=self.seen,done=self.done,history=self.history,completions=self.completions}
         -- Capture the goal and private config in the queued launcher BEFORE teleport.
         local ok=pcall(function()
             tele:SetTeleportSetting("DuyDuyChestActiveTrip",ticket)
@@ -347,15 +350,17 @@ end]]):format(jobId,ticket,loader))
         if self.goal or #self.completions>0 or self.hopping or os.clock()<self.nextPoll then return end
         self.nextPoll=os.clock()+math.max(1,tonumber(config.poll)or 2)
         local result,err
-        if self.claiming then result={events={self.claiming}}else result,err=call("/events")end
+        if self.claiming then result={events={self.claiming}}else result,err=call("/events?consumer="..http:UrlEncode(player.Name))end
         if not result then self.status=err;self.nextPoll=os.clock()+5;return end
         prune()
-        -- Prefer an eligible chest already in this job before considering travel.
-        for pass=1,2 do
+        -- Resume our unfinished claim first, then prefer the current job.
+        for pass=1,3 do
         for _,event in ipairs(result.events or {})do
             if event.placeId==game.PlaceId and event.chest=="Gingerbread Chest"and type(event.eventId)=="string"
-                and(pass==1 and event.jobId==game.JobId or pass==2 and event.jobId~=game.JobId)
-                and not event.completedAt and not self.seen[event.eventId]and validate(event)then
+                and(pass==1 and event.claimedBy==player.Name or pass>1 and not event.claimedBy
+                    and(pass==2 and event.jobId==game.JobId or pass==3 and event.jobId~=game.JobId))
+                and not event.completedAt and not self.done[event.eventId]
+                and(not self.seen[event.eventId]or event.claimedBy==player.Name)and validate(event)then
                 self.claiming=event
                 local claimed,why,code=call("/claim","POST",{eventId=event.eventId,consumer=player.Name})
                 if claimed then
@@ -380,6 +385,7 @@ end]]):format(jobId,ticket,loader))
         local goal=self.goal
         if goal then
             self.seen[goal.eventId]=os.time()
+            self.done[goal.eventId]=os.time()
             self.completions[#self.completions+1]={eventId=goal.eventId,consumer=player.Name,outcome=outcome,avoidPlayers=avoidPlayers,at=os.time(),nextAt=0}
         end
         self.claiming=nil;self:ClearGoal()
