@@ -94,7 +94,7 @@ return function(config,role,callbacks)
         self.ticket=state.ticket
         if role=="camp"and state.campSession==config.campSession then
             self.dynamicAvoid=state.dynamicAvoid or {}
-            if state.destination==game.JobId then self.campReports=state.campReports or {}end
+            if state.destination==game.JobId then self.campReports=state.campReports or {};self.keepCamp=state.keepCamp==true end
         end
         self.completions=type(state.completions)=="table"and state.completions or {}
         for _,entry in ipairs(self.completions)do entry.nextAt=0 end
@@ -120,6 +120,7 @@ return function(config,role,callbacks)
         if role=="camp"then for id in pairs(self.campReports)do reports[#reports+1]=id end end
         return {username=player.Name,role=role,placeId=game.PlaceId,jobId=game.JobId,
             campSession=role=="camp"and config.campSession or nil,reportIds=role=="camp"and reports or nil,
+            activeChestSeen=role=="hop"and self.goal and(self.goal.chestSeen==true or self.goal.attackConfirmed==true)or nil,
             avoidVersion=role=="camp"and self.avoidVersion or nil,activeEventId=role=="hop"and self.goal and self.goal.eventId or nil}
     end
     function self:Save()
@@ -128,7 +129,7 @@ return function(config,role,callbacks)
                 savedAt=os.time(),settled=self.settled==true,goal=self.goal,ticket=self.ticket,
                 seen=self.seen,done=self.done,history=self.history,completions=self.completions,
                 jobFailures=self.jobFailures,deadJobs=self.deadJobs,campSession=config.campSession,
-                dynamicAvoid=self.dynamicAvoid,campReports=self.campReports}))
+                dynamicAvoid=self.dynamicAvoid,campReports=self.campReports,keepCamp=self.keepCamp}))
         end)
     end
     function self:Heartbeat(clear)
@@ -139,19 +140,24 @@ return function(config,role,callbacks)
         if not result then self.status=err;self.nextPresence=os.clock()+5 end
         if result and role=="hop"then self:Save()end
         if role=="camp"and result and type(result.reportResults)=="table"then
+            local finished,missing=false,false
             for _,row in ipairs(result.reportResults)do
                 local at=self.campReports[row.eventId]
                 if at and(row.status=="finished"or row.status=="abandoned"or row.status=="expired"
                     or row.status=="missing"or row.status=="unknown"and os.time()-at>90)then
                     self.campReports[row.eventId]=nil;self.settled=true
-                    if row.status=="missing"then self.relocate=true end
+                    if row.status=="missing"then missing=true end
+                    if row.status=="finished"then finished=true end
                 end
             end
+            if missing then self.keepCamp=false;self.relocate=true
+            elseif finished then self.keepCamp=true;self.relocate=false;self.status="Chest cleared; keeping this camp"end
         end
         local directive=result and result.directive
         if role=="camp"and type(directive)=="table"and directive.reason=="chest_missing"
             and directive.jobId==game.JobId and directive.placeId==game.PlaceId
             and directive.campSession==config.campSession
+            and not self.keepCamp
             and type(directive.id)=="string"and self.relocateId~=directive.id then
             self.relocateId=directive.id;self.relocate=true;self.status="Chest missing; moving camp"
             for _,name in ipairs(directive.avoidPlayers or {})do
@@ -185,7 +191,7 @@ return function(config,role,callbacks)
     end
     function self:Teleport(jobId,goal,settled)
         if not self.active or self.hopping or os.clock()<self.nextHop then return false end
-        if role=="camp"and self:CampWaiting()then self.status="Waiting for chest verification";return false end
+        if role=="camp"and(self:CampWaiting()or self.keepCamp)then self.status=self.keepCamp and "Keeping verified camp"or "Waiting for chest verification";return false end
         if jobId==game.JobId then
             if goal then self.goal=goal end
             self.settled=true;self:Save();return true
@@ -200,7 +206,7 @@ return function(config,role,callbacks)
         local transit={role=role,ticket=ticket,placeId=game.PlaceId,destination=jobId,goal=goal,settled=settled==true,
             savedAt=os.time(),seen=self.seen,done=self.done,history=self.history,completions=self.completions,
             jobFailures=self.jobFailures,deadJobs=self.deadJobs,campSession=config.campSession,
-            dynamicAvoid=self.dynamicAvoid,campReports=self.campReports}
+            dynamicAvoid=self.dynamicAvoid,campReports=self.campReports,keepCamp=self.keepCamp}
         -- Capture the goal and private config in the queued launcher BEFORE teleport.
         local ok=pcall(function()
             tele:SetTeleportSetting("DuyDuyChestActiveTrip",ticket)
@@ -344,12 +350,17 @@ end]]):format(jobId,ticket,loader))
     function self:ClearGoal()
         self.goal=nil;self.settled=true;self:Save()
     end
-    function self:Finish(outcome,avoidPlayers)
+    function self:Finish(outcome,avoidPlayers,evidence)
         local goal=self.goal
         if goal then
+            evidence=evidence or {}
+            local seen=evidence.chestSeen==true or goal.chestSeen==true
+            local attacked=evidence.attackConfirmed==true or goal.attackConfirmed==true
+            if outcome=="missing"and(seen or attacked)then outcome="finished";avoidPlayers=nil end
             self.seen[goal.eventId]=os.time()
             self.done[goal.eventId]=os.time()
-            self.completions[#self.completions+1]={eventId=goal.eventId,consumer=player.Name,outcome=outcome,avoidPlayers=avoidPlayers,at=os.time(),nextAt=0}
+            self.completions[#self.completions+1]={eventId=goal.eventId,consumer=player.Name,outcome=outcome,avoidPlayers=avoidPlayers,
+                chestSeen=seen,attackConfirmed=attacked,at=os.time(),nextAt=0}
         end
         self.claiming=nil;self:ClearGoal()
     end
@@ -358,7 +369,8 @@ end]]):format(jobId,ticket,loader))
         if not entry then return true end
         if os.clock()<(entry.nextAt or 0)then return false end
         if os.time()-(entry.at or 0)>600 then table.remove(self.completions,1);self:Save();return #self.completions==0 end
-        local result,err,code=call("/complete","POST",{eventId=entry.eventId,consumer=entry.consumer,outcome=entry.outcome,avoidPlayers=entry.avoidPlayers})
+        local result,err,code=call("/complete","POST",{eventId=entry.eventId,consumer=entry.consumer,outcome=entry.outcome,avoidPlayers=entry.avoidPlayers,
+            chestSeen=entry.chestSeen,attackConfirmed=entry.attackConfirmed})
         if result or code==410 or code==409 then
             table.remove(self.completions,1);self:Save();return #self.completions==0
         end
@@ -1932,10 +1944,14 @@ end)()
                     and(entry:GetAttribute("Health")or 0)>0 then model=entry;trip.id=entry.Name;break end
             end
         end
+        if nativeAlive or model then
+            trip.liveSeen=true
+            if not trip.seenSaved and relayChestProgress then relayChestProgress(trip);trip.seenSaved=true end
+        end
         if not model then
             local confirmed=trip.serverRemoved or not nativeAlive and(deadModel or rows~=nil)
-            if confirmed and(trip.found or os.clock()-(trip.arrivalAt or os.clock())>15)then
-                trip.outcome=trip.attacked and "finished"or "missing"
+            if confirmed and(trip.found or trip.liveSeen or os.clock()-(trip.arrivalAt or os.clock())>15)then
+                trip.outcome=(trip.attacked or trip.found or trip.liveSeen)and "finished"or "missing"
                 finishGinger("Chest gone; resuming previous tasks");return false
             end
             ginger.stage=nativeAlive and "Chest alive; waiting for its model"or "Verifying chest data";return true
@@ -2855,13 +2871,19 @@ end]]):format(transit.destination,http:JSONEncode(launch),http:JSONEncode(transi
     end
     relayChestProgress=function(trip)
         if relayClient and relayClient.goal and trip.relay then
-            relayClient.goal.attackConfirmed=true;relayClient.goal.chestId=trip.id;relayClient:Save()
+            if trip.attacked then relayClient.goal.attackConfirmed=true end
+            if trip.liveSeen or trip.found or trip.attacked then relayClient.goal.chestSeen=true end
+            relayClient.goal.chestId=trip.id;relayClient:Save()
         end
     end
     relayChestFinished=function(reason,trip)
         if relayClient then
             local outcome=trip and trip.outcome or trip and trip.mapped and reason=="Chest gone; resuming previous tasks"
                 and(trip.found and "finished"or "missing")or "abandoned"
+            local goal=relayClient.goal
+            local evidence={chestSeen=trip and(trip.liveSeen or trip.found)==true or goal and goal.chestSeen==true,
+                attackConfirmed=trip and trip.attacked==true or goal and goal.attackConfirmed==true}
+            if outcome=="missing"and(evidence.chestSeen or evidence.attackConfirmed)then outcome="finished"end
             local avoidPlayers={}
             if outcome=="missing"then
                 local excluded={}
@@ -2874,7 +2896,7 @@ end]]):format(transit.destination,http:JSONEncode(launch),http:JSONEncode(transi
                     if other~=players.LocalPlayer and not excluded[other.Name:lower()]then avoidPlayers[#avoidPlayers+1]=other.Name end
                 end
             end
-            relayClient:Finish(outcome,avoidPlayers);relayClient.leave=false;relayClient.initialPlacement=false
+            relayClient:Finish(outcome,avoidPlayers,evidence);relayClient.leave=false;relayClient.initialPlacement=false
             relayClient.status=reason.."; waiting here"
         end
     end
@@ -2898,7 +2920,8 @@ end]]):format(transit.destination,http:JSONEncode(launch),http:JSONEncode(transi
         if not ginger.current or not ginger.current.relay then
             releaseTarget();table.clear(ginger.queue)
             epoch+=1;token=epoch
-            ginger.current={area=goal.zone,world=goal.world,id=goal.chestId,attacked=goal.attackConfirmed==true,received=os.clock(),relay=true}
+            ginger.current={area=goal.zone,world=goal.world,id=goal.chestId,attacked=goal.attackConfirmed==true,
+                liveSeen=goal.chestSeen==true,received=os.clock(),relay=true}
         end
         gingerStep(token)
         return true
