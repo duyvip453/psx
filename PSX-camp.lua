@@ -171,6 +171,8 @@ return function(config,role,callbacks)
     end
     local self={active=true,role=role,username=player.Name,status="Connecting",sent=0,seen={},done={},history={},completions={},dynamicAvoid={},avoidVersion=-1,nextPresence=0,nextPoll=0,nextHop=0}
     self.jobFailures={};self.deadJobs={};self.campReports={}
+    self.chestReadyAt=0
+    if role=="hop"then pcall(function()self.chestReadyAt=tonumber(tele:GetTeleportSetting("DuyDuyPSXChestReadyAt"))or 0 end)end
     local setting="DuyDuyChestTransit_"..role
     local state
     pcall(function()
@@ -183,6 +185,7 @@ return function(config,role,callbacks)
         and type(state.savedAt)=="number"and os.time()-state.savedAt>=0 and os.time()-state.savedAt<600 then
         self.seen=state.seen or {};self.history=state.history or {}
         self.done=state.done or {}
+        self.chestReadyAt=math.max(self.chestReadyAt,tonumber(state.chestReadyAt)or 0)
         self.jobFailures=state.jobFailures or {};self.deadJobs=state.deadJobs or {}
         if state.destination==game.JobId then self.jobFailures[game.JobId]=nil;self.deadJobs[game.JobId]=nil end
         self.ticket=state.ticket
@@ -223,7 +226,7 @@ return function(config,role,callbacks)
                 savedAt=os.time(),settled=self.settled==true,goal=self.goal,ticket=self.ticket,
                 seen=self.seen,done=self.done,history=self.history,completions=self.completions,
                 jobFailures=self.jobFailures,deadJobs=self.deadJobs,campSession=config.campSession,
-                dynamicAvoid=self.dynamicAvoid,campReports=self.campReports,keepCamp=self.keepCamp}))
+                dynamicAvoid=self.dynamicAvoid,campReports=self.campReports,keepCamp=self.keepCamp,chestReadyAt=self.chestReadyAt}))
         end)
     end
     function self:Heartbeat(clear)
@@ -311,7 +314,7 @@ return function(config,role,callbacks)
         local transit={role=role,ticket=ticket,placeId=game.PlaceId,destination=jobId,goal=goal,settled=settled==true,
             savedAt=os.time(),seen=self.seen,done=self.done,history=self.history,completions=self.completions,
             jobFailures=self.jobFailures,deadJobs=self.deadJobs,campSession=config.campSession,
-            dynamicAvoid=self.dynamicAvoid,campReports=self.campReports,keepCamp=self.keepCamp}
+            dynamicAvoid=self.dynamicAvoid,campReports=self.campReports,keepCamp=self.keepCamp,chestReadyAt=self.chestReadyAt}
         -- A successful/awaited chest belongs to the source job, never the next server.
         if role=="camp"then transit.campReports={};transit.keepCamp=nil end
         -- Capture the goal and private config in the queued launcher BEFORE teleport.
@@ -419,6 +422,7 @@ end]]):format(jobId,ticket,loader))
         self.status=role=="camp"and "Waiting for a server with 0-1 other players"or "No free server outside the avoid list";return false
     end
     function self:NextEvent(validate)
+        if role=="hop"and os.time()<self.chestReadyAt then self.status="Chest cooldown: "..math.ceil(self.chestReadyAt-os.time()).."s";return end
         if self.goal or #self.completions>0 or self.hopping or os.clock()<self.nextPoll then return end
         self.nextPoll=os.clock()+math.max(1,tonumber(config.poll)or 2)
         local result,err
@@ -464,6 +468,10 @@ end]]):format(jobId,ticket,loader))
             local seen=evidence.chestSeen==true or goal.chestSeen==true
             local attacked=evidence.attackConfirmed==true or goal.attackConfirmed==true
             if outcome=="missing"and(seen or attacked)then outcome="finished";avoidPlayers=nil end
+            if role=="hop"and outcome=="finished"then
+                self.chestReadyAt=os.time()+360
+                pcall(function()tele:SetTeleportSetting("DuyDuyPSXChestReadyAt",self.chestReadyAt)end)
+            end
             self.seen[goal.eventId]=os.time()
             self.done[goal.eventId]=os.time()
             self.completions[#self.completions+1]={eventId=goal.eventId,consumer=player.Name,outcome=outcome,avoidPlayers=avoidPlayers,

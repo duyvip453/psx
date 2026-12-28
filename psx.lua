@@ -44,6 +44,9 @@ return function(context)
     local previous = environment.DuyDuyPSXRuntime
     if previous and previous.Stop then previous.Stop() end
     local session = previous and previous.jobId == game.JobId and previous.session or {hatches={}}
+    pcall(function()
+        session.gingerReadyAt=math.max(session.gingerReadyAt or 0,tonumber(game:GetService("TeleportService"):GetTeleportSetting("DuyDuyPSXChestReadyAt"))or 0)
+    end)
     local indexState=session.index or {owned={},keep={},nextAttempt=0}
     session.index=indexState
     pendingHatch=session.pendingHatch
@@ -77,6 +80,8 @@ return function(config,role,callbacks)
     end
     local self={active=true,role=role,username=player.Name,status="Connecting",sent=0,seen={},done={},history={},completions={},dynamicAvoid={},avoidVersion=-1,nextPresence=0,nextPoll=0,nextHop=0}
     self.jobFailures={};self.deadJobs={};self.campReports={}
+    self.chestReadyAt=0
+    if role=="hop"then pcall(function()self.chestReadyAt=tonumber(tele:GetTeleportSetting("DuyDuyPSXChestReadyAt"))or 0 end)end
     local setting="DuyDuyChestTransit_"..role
     local state
     pcall(function()
@@ -89,6 +94,7 @@ return function(config,role,callbacks)
         and type(state.savedAt)=="number"and os.time()-state.savedAt>=0 and os.time()-state.savedAt<600 then
         self.seen=state.seen or {};self.history=state.history or {}
         self.done=state.done or {}
+        self.chestReadyAt=math.max(self.chestReadyAt,tonumber(state.chestReadyAt)or 0)
         self.jobFailures=state.jobFailures or {};self.deadJobs=state.deadJobs or {}
         if state.destination==game.JobId then self.jobFailures[game.JobId]=nil;self.deadJobs[game.JobId]=nil end
         self.ticket=state.ticket
@@ -129,7 +135,7 @@ return function(config,role,callbacks)
                 savedAt=os.time(),settled=self.settled==true,goal=self.goal,ticket=self.ticket,
                 seen=self.seen,done=self.done,history=self.history,completions=self.completions,
                 jobFailures=self.jobFailures,deadJobs=self.deadJobs,campSession=config.campSession,
-                dynamicAvoid=self.dynamicAvoid,campReports=self.campReports,keepCamp=self.keepCamp}))
+                dynamicAvoid=self.dynamicAvoid,campReports=self.campReports,keepCamp=self.keepCamp,chestReadyAt=self.chestReadyAt}))
         end)
     end
     function self:Heartbeat(clear)
@@ -217,7 +223,7 @@ return function(config,role,callbacks)
         local transit={role=role,ticket=ticket,placeId=game.PlaceId,destination=jobId,goal=goal,settled=settled==true,
             savedAt=os.time(),seen=self.seen,done=self.done,history=self.history,completions=self.completions,
             jobFailures=self.jobFailures,deadJobs=self.deadJobs,campSession=config.campSession,
-            dynamicAvoid=self.dynamicAvoid,campReports=self.campReports,keepCamp=self.keepCamp}
+            dynamicAvoid=self.dynamicAvoid,campReports=self.campReports,keepCamp=self.keepCamp,chestReadyAt=self.chestReadyAt}
         -- A successful/awaited chest belongs to the source job, never the next server.
         if role=="camp"then transit.campReports={};transit.keepCamp=nil end
         -- Capture the goal and private config in the queued launcher BEFORE teleport.
@@ -325,6 +331,7 @@ end]]):format(jobId,ticket,loader))
         self.status=role=="camp"and "Waiting for a server with 0-1 other players"or "No free server outside the avoid list";return false
     end
     function self:NextEvent(validate)
+        if role=="hop"and os.time()<self.chestReadyAt then self.status="Chest cooldown: "..math.ceil(self.chestReadyAt-os.time()).."s";return end
         if self.goal or #self.completions>0 or self.hopping or os.clock()<self.nextPoll then return end
         self.nextPoll=os.clock()+math.max(1,tonumber(config.poll)or 2)
         local result,err
@@ -370,6 +377,10 @@ end]]):format(jobId,ticket,loader))
             local seen=evidence.chestSeen==true or goal.chestSeen==true
             local attacked=evidence.attackConfirmed==true or goal.attackConfirmed==true
             if outcome=="missing"and(seen or attacked)then outcome="finished";avoidPlayers=nil end
+            if role=="hop"and outcome=="finished"then
+                self.chestReadyAt=os.time()+360
+                pcall(function()tele:SetTeleportSetting("DuyDuyPSXChestReadyAt",self.chestReadyAt)end)
+            end
             self.seen[goal.eventId]=os.time()
             self.done[goal.eventId]=os.time()
             self.completions[#self.completions+1]={eventId=goal.eventId,consumer=player.Name,outcome=outcome,avoidPlayers=avoidPlayers,
@@ -1790,6 +1801,9 @@ end)()
     end
 
     -- [PSX-GINGERBREAD] Live notices only; chat history is never a travel order.
+    local function gingerWait()
+        return math.max(0,math.max(session.gingerReadyAt or 0,runtime.relay and runtime.relay.chestReadyAt or 0)-os.time())
+    end
     local function parseGingerNotice(message)
         local text=tostring(message):gsub("<[^>]*>","")
         text=text:gsub("&lt;","<"):gsub("&gt;",">"):gsub("&amp;","&")
@@ -1818,7 +1832,7 @@ end)()
         ginger.queue[#ginger.queue+1]={area=area,world=dir.world,worldLabel=world,id=id,received=now}
         if #ginger.queue>5 then table.remove(ginger.queue,1)end
         ginger.lastNotice=area;ginger.stage="Spawn detected: "..area
-        if not ginger.current and #ginger.queue==1 then
+        if not ginger.current and #ginger.queue==1 and gingerWait()==0 then
             epoch+=1
             local _,h,r=character()
             if h and r then h:MoveTo(r.Position)end
@@ -1899,6 +1913,10 @@ end)()
     end
     local function finishGinger(reason)
         local finished=ginger.current
+        if finished and finished.outcome=="finished"then
+            session.gingerReadyAt=os.time()+360
+            pcall(function()game:GetService("TeleportService"):SetTeleportSetting("DuyDuyPSXChestReadyAt",session.gingerReadyAt)end)
+        end
         if target and target.chest=="Gingerbread Chest"then releaseTarget()end
         ginger.current=nil;ginger.stage=reason
         report("Gingerbread",nil)
@@ -1906,10 +1924,12 @@ end)()
     end
     local function gingerStep(token)
         if not flags.PSXAutoGingerbreadChest and not(flags.PSXAutoHop and ginger.current and ginger.current.relay)then return false end
+        local remaining=gingerWait()
+        if remaining>0 and not ginger.current then ginger.stage="Chest cooldown: "..math.ceil(remaining).."s | Queued: "..#ginger.queue;return false end
         if not ginger.current then
             while #ginger.queue>0 do
                 local candidate=table.remove(ginger.queue,1)
-                if os.clock()-candidate.received<90 then ginger.current=candidate;break end
+                if os.clock()-candidate.received<600 then candidate.received=os.clock();ginger.current=candidate;break end
             end
             if not ginger.current then return false end
             releaseTarget()
@@ -2916,6 +2936,7 @@ end]]):format(transit.destination,http:JSONEncode(launch),http:JSONEncode(transi
     relayStep=function(token)
         local client=ensureRelay()
         if client.hopping then return true end
+        if gingerWait()>0 and not ginger.current then client.status="Chest cooldown: "..math.ceil(gingerWait()).."s";return false end
         if client.leave then
             if target then releaseTarget()end
             client:HopLow();return true
