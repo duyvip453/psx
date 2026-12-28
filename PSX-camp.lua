@@ -170,7 +170,7 @@ return function(config,role,callbacks)
         avoid[name:lower()]=true
     end
     local self={active=true,role=role,username=player.Name,status="Connecting",sent=0,seen={},done={},history={},completions={},dynamicAvoid={},avoidVersion=-1,nextPresence=0,nextPoll=0,nextHop=0}
-    self.jobFailures={};self.deadJobs={}
+    self.jobFailures={};self.deadJobs={};self.campReports={}
     local setting="DuyDuyChestTransit_"..role
     local state
     pcall(function()
@@ -186,6 +186,10 @@ return function(config,role,callbacks)
         self.jobFailures=state.jobFailures or {};self.deadJobs=state.deadJobs or {}
         if state.destination==game.JobId then self.jobFailures[game.JobId]=nil;self.deadJobs[game.JobId]=nil end
         self.ticket=state.ticket
+        if role=="camp"and state.campSession==config.campSession then
+            self.dynamicAvoid=state.dynamicAvoid or {}
+            if state.destination==game.JobId then self.campReports=state.campReports or {}end
+        end
         self.completions=type(state.completions)=="table"and state.completions or {}
         for _,entry in ipairs(self.completions)do entry.nextAt=0 end
         self.settled=state.destination==game.JobId and state.settled or false
@@ -206,7 +210,10 @@ return function(config,role,callbacks)
     end
     function self:Call(...)return call(...)end
     local function presence()
+        local reports={}
+        if role=="camp"then for id in pairs(self.campReports)do reports[#reports+1]=id end end
         return {username=player.Name,role=role,placeId=game.PlaceId,jobId=game.JobId,
+            campSession=role=="camp"and config.campSession or nil,reportIds=role=="camp"and reports or nil,
             avoidVersion=role=="camp"and self.avoidVersion or nil,activeEventId=role=="hop"and self.goal and self.goal.eventId or nil}
     end
     function self:Save()
@@ -214,7 +221,8 @@ return function(config,role,callbacks)
             tele:SetTeleportSetting(setting,http:JSONEncode({role=role,placeId=game.PlaceId,destination=game.JobId,
                 savedAt=os.time(),settled=self.settled==true,goal=self.goal,ticket=self.ticket,
                 seen=self.seen,done=self.done,history=self.history,completions=self.completions,
-                jobFailures=self.jobFailures,deadJobs=self.deadJobs}))
+                jobFailures=self.jobFailures,deadJobs=self.deadJobs,campSession=config.campSession,
+                dynamicAvoid=self.dynamicAvoid,campReports=self.campReports}))
         end)
     end
     function self:Heartbeat(clear)
@@ -224,21 +232,33 @@ return function(config,role,callbacks)
         local result,err=call("/presence","POST",data)
         if not result then self.status=err;self.nextPresence=os.clock()+5 end
         if result and role=="hop"then self:Save()end
-        if role=="camp"and result and type(result.avoidPlayers)=="table"then
-            self.dynamicAvoid={}
-            for _,name in ipairs(result.avoidPlayers)do
-                if type(name)=="string"and name:match("^[%w_]+$")then self.dynamicAvoid[name:lower()]=true end
+        if role=="camp"and result and type(result.reportResults)=="table"then
+            for _,row in ipairs(result.reportResults)do
+                local at=self.campReports[row.eventId]
+                if at and(row.status=="finished"or row.status=="abandoned"or row.status=="expired"
+                    or row.status=="missing"or row.status=="unknown"and os.time()-at>90)then
+                    self.campReports[row.eventId]=nil;self.settled=true
+                    if row.status=="missing"then self.relocate=true end
+                end
             end
-            self.avoidVersion=tonumber(result.avoidVersion)or self.avoidVersion
         end
         local directive=result and result.directive
         if role=="camp"and type(directive)=="table"and directive.reason=="chest_missing"
             and directive.jobId==game.JobId and directive.placeId==game.PlaceId
+            and directive.campSession==config.campSession
             and type(directive.id)=="string"and self.relocateId~=directive.id then
             self.relocateId=directive.id;self.relocate=true;self.status="Chest missing; moving camp"
+            for _,name in ipairs(directive.avoidPlayers or {})do
+                if type(name)=="string"and name:match("^[%w_]+$")then self.dynamicAvoid[name:lower()]=true end
+            end
         end
+        if result and role=="camp"then self:Save()end
         return result~=nil
     end
+    function self:TrackReport(id,at)
+        self.campReports[id]=at or os.time();self.nextPresence=0;self:Save()
+    end
+    function self:CampWaiting()return next(self.campReports)~=nil end
     function self:Collision()
         for _,other in ipairs(players:GetPlayers())do
             if other~=player and avoid[other.Name:lower()]then return other.Name end
@@ -259,6 +279,7 @@ return function(config,role,callbacks)
     end
     function self:Teleport(jobId,goal,settled)
         if not self.active or self.hopping or os.clock()<self.nextHop then return false end
+        if role=="camp"and self:CampWaiting()then self.status="Waiting for chest verification";return false end
         if jobId==game.JobId then
             if goal then self.goal=goal end
             self.settled=true;self:Save();return true
@@ -272,7 +293,8 @@ return function(config,role,callbacks)
         local ticket=http:GenerateGUID(false)
         local transit={role=role,ticket=ticket,placeId=game.PlaceId,destination=jobId,goal=goal,settled=settled==true,
             savedAt=os.time(),seen=self.seen,done=self.done,history=self.history,completions=self.completions,
-            jobFailures=self.jobFailures,deadJobs=self.deadJobs}
+            jobFailures=self.jobFailures,deadJobs=self.deadJobs,campSession=config.campSession,
+            dynamicAvoid=self.dynamicAvoid,campReports=self.campReports}
         -- Capture the goal and private config in the queued launcher BEFORE teleport.
         local ok=pcall(function()
             tele:SetTeleportSetting("DuyDuyChestActiveTrip",ticket)
@@ -367,6 +389,10 @@ end]]):format(jobId,ticket,loader))
         table.sort(candidates,function(a,b)if a.playing==b.playing then return a.id<b.id end;return a.playing<b.playing end)
         for _,row in ipairs(candidates)do
             local data=presence();data.destination=row.id;data.avoid=config.avoid or {}
+            if role=="camp"then
+                data.avoid=table.clone(data.avoid)
+                for name in pairs(self.dynamicAvoid)do if #data.avoid<100 then data.avoid[#data.avoid+1]=name end end
+            end
             local reserved,why,code=call("/reserve","POST",data)
             if reserved then self.nextHop=0;return self:Teleport(row.id,nil,true)end
             if code~=409 then self.status=why;return false end
@@ -402,6 +428,9 @@ end]]):format(jobId,ticket,loader))
     end
     function self:Publish(event)
         local result,err=call("/publish","POST",event)
+        if result and role=="camp"and self.campReports[event.eventId]and type(result.eventId)=="string"and result.eventId~=event.eventId then
+            self.campReports[result.eventId]=self.campReports[event.eventId];self.campReports[event.eventId]=nil;self:Save()
+        end
         if result then if not result.duplicate then self.sent+=1 end;self.status="Chest reported: "..event.zone
         else self.status=err end
         return result~=nil,result and result.duplicate==true
@@ -454,10 +483,12 @@ local http=game:GetService("HttpService")
 local players=game:GetService("Players")
 local player=players.LocalPlayer
 while not player do players:GetPropertyChangedSignal("LocalPlayer"):Wait();player=players.LocalPlayer end
+-- Automatic hops carry this value; a fresh launcher starts a fresh avoid session.
+if type(config.campSession)~="string"then config.campSession=http:GenerateGUID(false)end
 -- Data-only receipts survive re-execution in this job; old workers are stopped above.
 local memory=env.DuyDuyCampReports
-if type(memory)~="table"or memory.jobId~=game.JobId then
-    memory={jobId=game.JobId,reported={},outbox={},webhook={}}
+if type(memory)~="table"or memory.jobId~=game.JobId or memory.campSession~=config.campSession then
+    memory={jobId=game.JobId,campSession=config.campSession,reported={},outbox={},webhook={}}
     env.DuyDuyCampReports=memory
 end
 local webhook=createCampWebhook(config.webhook,http,
@@ -549,9 +580,10 @@ local function notice(area,world,id)
         end
     end
     local event={eventId=game.JobId..":"..http:GenerateGUID(false),placeId=game.PlaceId,jobId=game.JobId,
-        world=dir.world,zone=area,chest="Gingerbread Chest",chestId=id,reporter=player.Name,spawnAt=os.time()}
+        world=dir.world,zone=area,chest="Gingerbread Chest",chestId=id,reporter=player.Name,campSession=config.campSession,spawnAt=os.time()}
     outbox[#outbox+1]=event
     reported[area]={at=os.time(),id=id,event=event}
+    client:TrackReport(event.eventId,event.spawnAt)
 end
 local function chat(message)
     local text=tostring(message):gsub("<[^>]*>",""):gsub("&amp;","&")
@@ -633,7 +665,8 @@ task.spawn(function()
             end
             local competitor=client:Competitor()
             if competitor then client.status="Avoiding reported player: "..competitor end
-            if not client.settled or population>limit or client.relocate or competitor then client:HopLow()end
+            if client:CampWaiting()then client.status="Waiting for chest verification"
+            elseif not client.settled or population>limit or client.relocate or competitor then client:HopLow()end
             if os.clock()>=nextInput then
                 nextInput=os.clock()+30
                 if not game:GetService("UserInputService"):GetFocusedTextBox()then
