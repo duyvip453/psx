@@ -265,6 +265,14 @@ return function(config,role,callbacks)
         self.campReports[id]=at or os.time();self.nextPresence=0;self:Save()
     end
     function self:CampWaiting()return next(self.campReports)~=nil end
+    function self:CampPopulation()
+        local roster=players:GetPlayers()
+        local limit=2
+        for _,other in ipairs(roster)do
+            if other~=player and other.Name:lower()=="chaseeaglefury2015"then limit=3;break end
+        end
+        return #roster,limit
+    end
     function self:Collision()
         for _,other in ipairs(players:GetPlayers())do
             if other~=player and avoid[other.Name:lower()]then return other.Name end
@@ -285,7 +293,10 @@ return function(config,role,callbacks)
     end
     function self:Teleport(jobId,goal,settled)
         if not self.active or self.hopping or os.clock()<self.nextHop then return false end
-        if role=="camp"and(self:CampWaiting()or self.keepCamp)then self.status=self.keepCamp and "Keeping verified camp"or "Waiting for chest verification";return false end
+        if role=="camp"and(self:CampWaiting()or self.keepCamp)then
+            local population,limit=self:CampPopulation()
+            if population<=limit then self.status=self.keepCamp and "Keeping verified camp"or "Waiting for chest verification";return false end
+        end
         if jobId==game.JobId then
             if goal then self.goal=goal end
             self.settled=true;self:Save();return true
@@ -301,6 +312,8 @@ return function(config,role,callbacks)
             savedAt=os.time(),seen=self.seen,done=self.done,history=self.history,completions=self.completions,
             jobFailures=self.jobFailures,deadJobs=self.deadJobs,campSession=config.campSession,
             dynamicAvoid=self.dynamicAvoid,campReports=self.campReports,keepCamp=self.keepCamp}
+        -- A successful/awaited chest belongs to the source job, never the next server.
+        if role=="camp"then transit.campReports={};transit.keepCamp=nil end
         -- Capture the goal and private config in the queued launcher BEFORE teleport.
         local ok=pcall(function()
             tele:SetTeleportSetting("DuyDuyChestActiveTrip",ticket)
@@ -663,23 +676,20 @@ task.spawn(function()
 end)
 task.spawn(function()
     while active do
-        local roster=players:GetPlayers()
-        local population=#roster
-        local limit=2
-        for _,other in ipairs(roster)do
-            if other~=player and other.Name:lower()=="chaseeaglefury2015"then limit=3;break end
-        end
+        local population,limit=client:CampPopulation()
         local ok=pcall(function()
             watchCoins();client:Heartbeat()
+            population,limit=client:CampPopulation()
             if client.settled and not arrivalChecked then
                 arrivalChecked=true
                 if client:Collision()then client.relocate=true end
             end
             local competitor=client:Competitor()
             if competitor then client.status="Avoiding reported player: "..competitor end
-            if client:CampWaiting()then client.status="Waiting for chest verification"
+            if population>limit then client.status="Server crowded; moving camp";client:HopLow()
+            elseif client:CampWaiting()then client.status="Waiting for chest verification"
             elseif client.keepCamp then client.status="Chest cleared; keeping this camp"
-            elseif not client.settled or population>limit or client.relocate or competitor then client:HopLow()end
+            elseif not client.settled or client.relocate or competitor then client:HopLow()end
             if os.clock()>=nextInput then
                 nextInput=os.clock()+30
                 if not game:GetService("UserInputService"):GetFocusedTextBox()then
