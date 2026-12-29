@@ -39,6 +39,7 @@ return function(context)
     local pendingDelete
     local worker
     local deleteWorker
+    local rankRewardWorker
     local epoch = 0
     local environment = getgenv()
     local previous = environment.DuyDuyPSXRuntime
@@ -2734,6 +2735,66 @@ end)()
         end
         if flags.PSXFarm then farmStep(area,token) end
     end
+    -- [PSX-RANK-REWARD] Passive claim only: never owns movement or farm state.
+    local rankReward=session.rankReward or {nextAt=0,claims=0}
+    session.rankReward=rankReward
+    runtime.rankReward=rankReward
+    local function rankRewardStep()
+        local now=os.clock()
+        if not active or now<(rankReward.nextAt or 0)then return end
+        rankReward.nextAt=now+5
+        local L=api()
+        if not L.Loaded or runtime.hopping or not L.WorldCmds.CanDoAction()then
+            rankReward.status="Waiting for game readiness";return
+        end
+        local data=L.Save.Get()
+        if not active or not data then return end
+        local rank=L.Directory.Ranks[data.Rank]
+        if not rank or type(rank.rewards)~="table"or #rank.rewards==0 then
+            rankReward.status="No rewards for current rank";rankReward.nextAt=now+30;return
+        end
+        local timer=data.RankTimer
+        local cooldown=rank.rewardCooldown
+        if type(timer)~="number"or type(cooldown)~="number"or cooldown<0 then
+            rankReward.status="Waiting for rank data";return
+        end
+        local pending=rankReward.pending
+        if pending then
+            if timer>pending.timer then
+                rankReward.claims=(rankReward.claims or 0)+1
+                rankReward.pending=nil;rankReward.status="Rank reward confirmed"
+            elseif now-pending.at<10 then
+                rankReward.status="Confirming rank reward";return
+            else
+                rankReward.pending=nil;rankReward.nextAt=now+30
+                rankReward.status="Rank reward unconfirmed; retry later";return
+            end
+        end
+        if not rankReward.serverTime or now-(rankReward.syncedAt or 0)>=300 then
+            local stamp=invoke("Get OSTime")
+            if not active then return end
+            assert(type(stamp)=="number"and stamp==stamp,"Rank reward server clock unavailable")
+            rankReward.serverTime=stamp;rankReward.syncedAt=os.clock()
+        end
+        local serverNow=rankReward.serverTime+os.clock()-rankReward.syncedAt
+        local remaining=timer+cooldown-serverNow
+        if remaining>0 then
+            rankReward.remaining=remaining
+            rankReward.status="Rank reward cooldown"
+            return
+        end
+        if not active or runtime.hopping or not L.WorldCmds.CanDoAction()then return end
+        rankReward.remaining=0
+        rankReward.pending={timer=timer,at=os.clock()}
+        rankReward.status="Claiming rank reward"
+        local accepted,reason=invoke("Redeem Rank Rewards")
+        if not active then return end
+        if not accepted then
+            rankReward.pending=nil;rankReward.nextAt=os.clock()+30
+            rankReward.status="Rank reward rejected: "..tostring(reason or "not ready")
+        end
+    end
+    -- [PSX-RANK-REWARD-END]
     local function start()
         if not deleteWorker then
             -- Watch capacity independently from movement and hatch scheduling.
@@ -2767,6 +2828,7 @@ end)()
     end
     function features.Stop()
         active=false
+        if rankRewardWorker then pcall(task.cancel,rankRewardWorker);rankRewardWorker=nil end
         epoch+=1
         if stopRelay then stopRelay(true)end
         disconnectGinger();table.clear(ginger.queue);ginger.current=nil;ginger.stage="Off"
@@ -3101,5 +3163,12 @@ end]]):format(transit.destination,http:JSONEncode(launch),http:JSONEncode(transi
             epoch+=1
         end}
     end
+    rankRewardWorker=task.defer(function()
+        while active do
+            local ok,problem=pcall(rankRewardStep)
+            if active then report("RankReward",not ok and tostring(problem)or nil)end
+            task.wait(5)
+        end
+    end)
     return features
 end
