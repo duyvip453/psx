@@ -446,8 +446,11 @@ end)()
         if context.fire then return context.fire(name, ...) end
         remote(name,true):FireServer(...)
     end
-    local function withWorldRequest(callback)
-        if restoreWorldRequest then return false end
+    local worldRequestBridge
+    local function ensureWorldRequestBridge()
+        if not active then return false end
+        if worldRequestBridge and debug.getupvalue(worldRequestBridge.loader,worldRequestBridge.slot)==worldRequestBridge.proxy then return true end
+        if restoreWorldRequest then restoreWorldRequest()end
         local network=api().Network
         local request=remote("Request World",false)
         local original=network.Invoke
@@ -458,7 +461,7 @@ end)()
         end
         assert(slot and type(debug.setupvalue)=="function","Native world request binding is unavailable")
         local function scopedInvoke(name,...)
-            if name=="Request World"then
+            if active and name=="Request World"then
                 local accepted,message=request:InvokeServer(...)
                 runtime.worldRequest={world=(...),accepted=accepted,reason=message}
                 return accepted,message
@@ -469,11 +472,16 @@ end)()
         local function restore()
             if debug.getupvalue(loader,slot)==scopedNetwork then debug.setupvalue(loader,slot,network)end
             if restoreWorldRequest==restore then restoreWorldRequest=nil end
+            if worldRequestBridge and worldRequestBridge.proxy==scopedNetwork then worldRequestBridge=nil end
         end
         restoreWorldRequest=restore
         debug.setupvalue(loader,slot,scopedNetwork)
+        worldRequestBridge={loader=loader,slot=slot,proxy=scopedNetwork}
+        return true
+    end
+    local function withWorldRequest(callback)
+        if not ensureWorldRequestBridge()then return false end
         local ok,result,message=pcall(callback)
-        restore()
         if not ok then error(result,0)end
         return result,message
     end
@@ -3165,6 +3173,10 @@ end]]):format(transit.destination,http:JSONEncode(launch),http:JSONEncode(transi
     end
     rankRewardWorker=task.defer(function()
         while active do
+            -- Keep the WorldCmds-only bridge available for native menu/cannon
+            -- calls too; manual travel must not depend on an auto-farm toggle.
+            local bridged,bridgeError=pcall(ensureWorldRequestBridge)
+            if active then report("WorldRequest",not bridged and tostring(bridgeError)or nil)end
             local ok,problem=pcall(rankRewardStep)
             if active then report("RankReward",not ok and tostring(problem)or nil)end
             task.wait(5)
