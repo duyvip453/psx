@@ -1078,7 +1078,14 @@ local function createToggle(id,caption)bind(id,"toggle",caption)end
 local function createInput(id,caption,min,max)bind(id,"input",caption,nil,false,min,max)end
 local function createDropdown(id,caption,values,multiple)bind(id,"dropdown",caption,values,multiple)end
 local function createButton(id,caption)
-    local callback=function()return features[id].duy()end
+    local callback=function()
+        -- An explicit manual hop takes precedence over the relay worker.
+        -- Use the registry so the checkbox and external Snapshot stay in sync.
+        if (id=="PSXHopLow"or id=="PSXHopHigh")and registry:Get("PSXAutoHop")==true then
+            registry:Set("PSXAutoHop",false)
+        end
+        return features[id].duy()
+    end
     local widget=currentTab:CreateButton({name=caption,callback=callback})
     registry:Register(id,"button",widget,callback,{name=caption,tab=currentTabName})
     registered[#registered+1]=id;controller.widgets[id]=widget

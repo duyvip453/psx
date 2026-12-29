@@ -2784,29 +2784,53 @@ end)()
     local hopConfigReader
     function features.SetHopConfigReader(reader)hopConfigReader=reader end
     local function hopServer(order,preview)
-        if flags.PSXAutoHop then return false,"Turn off Auto Hop before a manual server hop"end
-        if runtime.hopping then return false,"A server hop is already pending"end
+        local function reject(message)report("Server",message);return false,message end
+        if flags.PSXAutoHop then return reject("Turn off Auto Hop Chest before a manual server hop")end
+        if runtime.hopping then return reject("A server hop is already pending")end
         runtime.hopping=true
+        local attempt={}
+        runtime.hopAttempt=attempt
+        local failed
+        local function release(message)
+            if failed then
+                failed:Disconnect()
+                local index=table.find(hopConnections,failed)
+                if index then table.remove(hopConnections,index)end
+                failed=nil
+            end
+            if runtime.hopAttempt~=attempt then return end
+            runtime.hopping=false;runtime.hopAttempt=nil
+            if message then report("Server",message)end
+        end
         local http=game:GetService("HttpService")
         local ok,data=pcall(function()
-            local url=("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&limit=100&excludeFullGames=true"):format(game.PlaceId,order)
-            return http:JSONDecode(game:HttpGet(url))
+            local rows={};local cursor
+            for _=1,3 do
+                local url=("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&limit=100&excludeFullGames=true"):format(game.PlaceId,order)
+                if cursor then url..="&cursor="..http:UrlEncode(cursor)end
+                local page=http:JSONDecode(game:HttpGet(url))
+                assert(type(page)=="table"and type(page.data)=="table","Public server API returned no data")
+                for _,row in ipairs(page.data)do
+                    if type(row.id)=="string"and row.id~=game.JobId and type(row.playing)=="number"
+                        and type(row.maxPlayers)=="number"and row.playing<row.maxPlayers then rows[#rows+1]=row end
+                end
+                if #rows>0 or type(page.nextPageCursor)~="string"or page.nextPageCursor==""then break end
+                cursor=page.nextPageCursor
+            end
+            return rows
         end)
-        if not ok or type(data)~="table"or type(data.data)~="table"then
-            runtime.hopping=false;report("Server","Cannot load the public server list; try again later.");return false
+        if not ok then
+            release("Cannot load public servers: "..tostring(data));return false,runtime.errors.Server
         end
-        local candidates={}
-        for _,server in ipairs(data.data)do
-            if type(server.id)=="string"and server.id~=game.JobId and type(server.playing)=="number"
-                and type(server.maxPlayers)=="number"and server.playing<server.maxPlayers then candidates[#candidates+1]=server end
-        end
+        local candidates=data
         table.sort(candidates,function(a,b)if a.playing==b.playing then return a.id<b.id end
             return order=="Asc"and a.playing<b.playing or order=="Desc"and a.playing>b.playing end)
         local best=candidates[1]
-        if not best then runtime.hopping=false;report("Server","No other public server has room.");return false end
+        if not best then release("No other public server has room.");return false,runtime.errors.Server end
         runtime.hopCandidate={id=best.id,players=best.playing,order=order}
         report("Server",nil)
-        if context.previewHop or preview then runtime.hopping=false;return best end
+        if context.previewHop or preview then release();return best end
+        local prepared,problem=pcall(function()
         local queue=queue_on_teleport or queue_on_tp or queueonteleport or queueontp
         if type(queue)=="function"and hopConfigReader then
             local json=http:JSONEncode({mode=context.launchConfig and context.launchConfig.mode or "normal",controls=hopConfigReader(),relay=context.launchConfig and context.launchConfig.relay})
@@ -2817,15 +2841,18 @@ getgenv().DuyDuyPSXConfig=game:GetService("HttpService"):JSONDecode(%q)
 assert(loadstring(game:HttpGet(%q)))()
 end]]):format(tostring(game.PlaceId),json,url))
         end
-        local service=game:GetService("TeleportService")
-        local failed
-        failed=service.TeleportInitFailed:Connect(function(who,_,reason)
-            if who==game.Players.LocalPlayer then runtime.hopping=false;report("Server",tostring(reason));failed:Disconnect()end
         end)
-        hopConnections[#hopConnections+1]=failed
-        local sent,err=pcall(service.TeleportToPlaceInstance,service,game.PlaceId,best.id,game.Players.LocalPlayer)
-        if not sent then failed:Disconnect();runtime.hopping=false;report("Server",tostring(err))end
-        task.delay(30,function()failed:Disconnect();runtime.hopping=false end)
+        if not prepared then release("Cannot prepare server hop: "..tostring(problem));return false,problem end
+        local service=game:GetService("TeleportService")
+        local sent,err=pcall(function()
+            failed=service.TeleportInitFailed:Connect(function(who,_,reason)
+                if who==game.Players.LocalPlayer then release("Teleport failed: "..tostring(reason))end
+            end)
+            hopConnections[#hopConnections+1]=failed
+            service:TeleportToPlaceInstance(game.PlaceId,best.id,game.Players.LocalPlayer)
+        end)
+        if not sent then release("Teleport failed: "..tostring(err))end
+        task.delay(30,function()release("Server hop timed out; press again to retry")end)
         return sent,err
     end
     features.PSXHopLow={duy=function()return hopServer("Asc")end}
